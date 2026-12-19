@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build Signed APK & AAB
@@ -19,6 +23,24 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Finds the folder that contains gradlew (repo root OR a sub-folder, e.g. after unzipping).
+      - name: Locate Gradle project root
+        shell: bash
+        run: |
+          GRADLEW="$(find . -maxdepth 4 -type f -name gradlew -printf '%d %p\n' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::gradlew not found in the repository (searched 4 levels deep)."
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$GRADLEW")"
+          echo "Gradle project root: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" || { echo "::error::gradle/wrapper/gradle-wrapper.jar missing in $PROJECT_DIR"; exit 1; }
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "::error::No app/ module found in $PROJECT_DIR"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -40,8 +62,21 @@ jobs:
           ls -la "$SDK_DIR/platforms" || true
           ls -la "$SDK_DIR/build-tools" || true
 
+      # Best effort: the project uses compileSdk 36 (minor API level 1). Install it if the runner lacks it.
+      - name: Ensure Android SDK platform 36
+        shell: bash
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36" "platforms;android-36.1" || echo "sdkmanager could not install one of the platforms (Gradle will try to download it)."
+          else
+            echo "sdkmanager not found; Gradle will try to download missing SDK parts."
+          fi
+
       - name: Ensure debug keystore
         shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -99,7 +134,7 @@ jobs:
             source "$CACHED_ENV"
             echo "Reused cached upload keystore (.keystore-cache/my-upload-key.jks)."
           else
-            STORE_PW="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
+            STORE_PW="$(openssl rand -hex 16)"
             KEY_PW="$STORE_PW"
             keytool -genkeypair -v \
               -storetype PKCS12 \
@@ -136,10 +171,12 @@ jobs:
           key: android-upload-keystore-v1-${{ github.repository }}
 
       - name: Make gradlew executable
+        working-directory: ${{ env.PROJECT_DIR }}
         run: chmod +x gradlew
 
       - name: Build Debug APK, Release APK, and Release AAB
         shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           ./gradlew --no-daemon --stacktrace \
             :app:assembleDebug \
@@ -148,6 +185,7 @@ jobs:
 
       - name: Verify APK and AAB signatures & collect outputs
         shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           mkdir -p ci_outputs
           cp app/build/outputs/apk/debug/*.apk ci_outputs/
@@ -185,6 +223,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zip2apk-builder-apk-aab
-          path: ci_outputs/
+          path: ${{ env.PROJECT_DIR }}/ci_outputs/
           if-no-files-found: error
           retention-days: 30
+
+      # Only on failure: lets you download the Gradle reports to see the real error.
+      - name: Upload build reports (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-reports
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/reports/
+            ${{ env.PROJECT_DIR }}/app/build/outputs/logs/
+          if-no-files-found: ignore
+          retention-days: 7
