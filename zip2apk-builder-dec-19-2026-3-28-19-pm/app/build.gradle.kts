@@ -27,6 +27,9 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
   @get:InputFiles
   abstract val inputJars: ConfigurableFileCollection
 
+  @get:org.gradle.api.tasks.Input
+  abstract val mappingRulesVersion: org.gradle.api.provider.Property<String>
+
   @get:OutputFile
   abstract val outputJar: RegularFileProperty
 
@@ -41,10 +44,15 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
       "javax/management/" to "com/example/artcompat/jmx/",
       "javax/swing/" to "com/example/artcompat/swing/",
       "java/awt/" to "com/example/artcompat/awt/",
-      "javax/xml/stream/" to "com/example/artcompat/xml/stream/"
+      "javax/xml/stream/" to "com/example/artcompat/xml/stream/",
+      "javax/annotation/processing/" to "com/example/artcompat/annotation/processing/",
+      "javax/lang/model/" to "com/example/artcompat/lang/model/",
+      "javax/script/" to "com/example/artcompat/script/",
+      "javax/tools/" to "com/example/artcompat/tools/"
     )
     val exactMap = mapOf(
-      "java/beans/Introspector" to "com/example/artcompat/beans/Introspector"
+      "java/beans/Introspector" to "com/example/artcompat/beans/Introspector",
+      "java/lang/ClassValue" to "com/example/artcompat/lang/ClassValue"
     )
     val remapper = object : Remapper(Opcodes.ASM9) {
       override fun map(internalName: String): String {
@@ -187,10 +195,264 @@ val kotlinCompilerRaw: Configuration by configurations.creating {
   isTransitive = false
 }
 
+val kotlinCompilerPom: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+val kotlinCompilerDepJars: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = true
+}
+
 val patchedKotlinCompilerJar = layout.buildDirectory.file("art_compat/kotlin-compiler-embeddable-art-2.4.21.jar")
 val patchKotlinCompilerForArt by tasks.registering(PatchKotlinCompilerTask::class) {
   inputJars.from(kotlinCompilerRaw)
+  mappingRulesVersion.set("v2-javax-processing-model-script-tools")
   outputJar.set(patchedKotlinCompilerJar)
+}
+
+abstract class VerifyArtCompatTask : DefaultTask() {
+  @get:InputFiles
+  abstract val jarsToScan: ConfigurableFileCollection
+
+  @get:InputFiles
+  abstract val androidJarFile: ConfigurableFileCollection
+
+  @get:OutputFile
+  abstract val reportFile: RegularFileProperty
+
+  @get:org.gradle.api.tasks.Input
+  abstract val excludedExact: org.gradle.api.provider.ListProperty<String>
+
+  @get:org.gradle.api.tasks.Input
+  abstract val excludedPrefixes: org.gradle.api.provider.ListProperty<String>
+
+  @TaskAction
+  fun verify() {
+    val androidJar = androidJarFile.singleFile
+    check(androidJar.isFile) { "android.jar not found at ${androidJar.absolutePath}" }
+
+    val availableInAndroid = HashSet<String>(16384)
+    ZipFile(androidJar).use { zf ->
+      val entries = zf.entries()
+      while (entries.hasMoreElements()) {
+        val name = entries.nextElement().name
+        if (name.endsWith(".class")) {
+          availableInAndroid.add(name.removeSuffix(".class"))
+        }
+      }
+    }
+
+    val excludedExactSet = excludedExact.get().toSet()
+    val excludedPrefixList = excludedPrefixes.get()
+    fun isExcluded(internalName: String): Boolean {
+      if (internalName in excludedExactSet) return true
+      return excludedPrefixList.any { internalName.startsWith(it) }
+    }
+
+    val missingRefs = sortedMapOf<String, LinkedHashSet<String>>()
+    val descRegex = Regex("""L((?:java|javax)/[A-Za-z0-9_$/]+);""")
+    var skippedMultiRelease = 0
+
+    fun scanConstantPool(bytes: ByteArray): Set<String> {
+      val refs = HashSet<String>()
+      if (bytes.size < 10) return refs
+      if ((bytes[0].toInt() and 0xFF) != 0xCA || (bytes[1].toInt() and 0xFF) != 0xFE ||
+        (bytes[2].toInt() and 0xFF) != 0xBA || (bytes[3].toInt() and 0xFF) != 0xBE
+      ) return refs
+      fun u2(p: Int) = ((bytes[p].toInt() and 0xFF) shl 8) or (bytes[p + 1].toInt() and 0xFF)
+      val cpCount = u2(8)
+      val utf8 = arrayOfNulls<String>(cpCount)
+      val classIdx = IntArray(cpCount) { -1 }
+      val descIdx = IntArray(cpCount) { -1 }
+      var pos = 10
+      var i = 1
+      while (i < cpCount && pos < bytes.size) {
+        val tag = bytes[pos++].toInt() and 0xFF
+        when (tag) {
+          1 -> { // Utf8
+            val len = u2(pos); pos += 2
+            if (pos + len > bytes.size) return refs
+            utf8[i] = String(bytes, pos, len, Charsets.UTF_8)
+            pos += len
+          }
+          3, 4, 9, 10, 11, 17, 18 -> pos += 4
+          12 -> { // NameAndType
+            pos += 2
+            descIdx[i] = u2(pos); pos += 2
+          }
+          5, 6 -> { pos += 8; i++ }
+          7 -> { classIdx[i] = u2(pos); pos += 2 }
+          16 -> { descIdx[i] = u2(pos); pos += 2 }
+          8, 19, 20 -> pos += 2
+          15 -> pos += 3
+          else -> return refs
+        }
+        i++
+      }
+      for (idx in 1 until cpCount) {
+        val ci = classIdx[idx]
+        if (ci in 1 until cpCount) {
+          val s = utf8[ci]
+          if (s != null) {
+            val clean = s.trimStart('[')
+            if (clean.startsWith("java/") || clean.startsWith("javax/")) {
+              refs.add(clean)
+            } else if (clean.startsWith("Ljava/") || clean.startsWith("Ljavax/")) {
+              descRegex.findAll(clean).forEach { refs.add(it.groupValues[1]) }
+            }
+          }
+        }
+        val di = descIdx[idx]
+        if (di in 1 until cpCount) {
+          val s = utf8[di]
+          if (s != null && (s.contains("Ljava/") || s.contains("Ljavax/"))) {
+            descRegex.findAll(s).forEach { refs.add(it.groupValues[1]) }
+          }
+        }
+      }
+      return refs
+    }
+
+    for (jar in jarsToScan.files.sortedBy { it.name }) {
+      if (!jar.isFile || !jar.name.endsWith(".jar")) continue
+      ZipFile(jar).use { zf ->
+        val entries = zf.entries()
+        while (entries.hasMoreElements()) {
+          val entry = entries.nextElement()
+          if (!entry.name.endsWith(".class") || entry.name == "module-info.class") continue
+          if (entry.name.startsWith("META-INF/versions/")) {
+            skippedMultiRelease++
+            continue
+          }
+          val bytes = zf.getInputStream(entry).use { it.readBytes() }
+          for (ref in scanConstantPool(bytes)) {
+            if ((ref.startsWith("java/") || ref.startsWith("javax/")) &&
+              ref !in availableInAndroid &&
+              !isExcluded(ref)
+            ) {
+              missingRefs.getOrPut(ref) { linkedSetOf() }.add("${jar.name}!${entry.name.removeSuffix(".class")}")
+            }
+          }
+        }
+      }
+    }
+
+    val out = reportFile.get().asFile
+    out.parentFile?.mkdirs()
+    val lines = mutableListOf<String>()
+    lines.add("verifyArtCompat scan against ${androidJar.absolutePath}")
+    lines.add("Scanned jars (${jarsToScan.files.size}):")
+    jarsToScan.files.sortedBy { it.name }.forEach { lines.add("  - ${it.name}") }
+    lines.add("Skipped META-INF/versions/* MRJAR class entries: $skippedMultiRelease")
+    lines.add("Excluded exact (shimmed/D8-desugared): $excludedExactSet")
+    lines.add("Excluded prefixes (shimmed/unused JVM-only): $excludedPrefixList")
+    lines.add("Missing java.*/javax.* classes: ${missingRefs.size}")
+    missingRefs.forEach { (cls, sources) ->
+      val sample = sources.take(3).joinToString(", ")
+      val extra = if (sources.size > 3) " (+${sources.size - 3} more)" else ""
+      lines.add("  MISSING: ${cls.replace('/', '.')} <- $sample$extra")
+    }
+    out.writeText(lines.joinToString("\n") + "\n")
+    println(lines.joinToString("\n"))
+
+    if (missingRefs.isNotEmpty()) {
+      throw org.gradle.api.GradleException(
+        "verifyArtCompat found ${missingRefs.size} java.*/javax.* class reference(s) missing from android-36/android.jar. See ${out.absolutePath}"
+      )
+    }
+  }
+}
+
+val artCompatReportFile = layout.buildDirectory.file("art_compat/verify-art-compat-report.txt")
+val verifyArtCompat by tasks.registering(VerifyArtCompatTask::class) {
+  dependsOn(patchKotlinCompilerForArt)
+  jarsToScan.from(patchedKotlinCompilerJar)
+  jarsToScan.from(kotlinCompilerDepJars)
+  val sdkDir = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME") ?: "/opt/android/sdk"
+  androidJarFile.from(file("$sdkDir/platforms/android-36/android.jar"))
+  excludedExact.set(
+    listOf(
+      "java/beans/Introspector",        // shimmed -> com.example.artcompat.beans.Introspector
+      "java/lang/ClassValue",           // shimmed -> com.example.artcompat.lang.ClassValue
+      "java/lang/invoke/LambdaMetafactory" // invokedynamic bootstrap desugared by D8
+    )
+  )
+  excludedPrefixes.set(
+    listOf(
+      "java/lang/management/",          // remapped -> artcompat.management
+      "javax/management/",              // remapped -> artcompat.jmx
+      "javax/swing/",                   // remapped -> artcompat.swing
+      "java/awt/",                      // remapped -> artcompat.awt
+      "javax/xml/stream/",              // remapped -> artcompat.xml.stream
+      "javax/annotation/processing/",   // remapped -> artcompat.annotation.processing
+      "javax/lang/model/",              // remapped -> artcompat.lang.model
+      "javax/script/",                  // remapped -> artcompat.script
+      "javax/tools/",                   // remapped -> artcompat.tools
+      "java/rmi/",                      // kotlin-daemon-embeddable only (never invoked in-process)
+      "java/lang/instrument/"           // kotlinx-coroutines AgentPremain only (never loaded on ART)
+    )
+  )
+  reportFile.set(artCompatReportFile)
+}
+
+abstract class WriteRuntimeClasspathCoordsTask : DefaultTask() {
+  @get:InputFiles
+  abstract val compilerPomFiles: ConfigurableFileCollection
+
+  @get:org.gradle.api.tasks.Input
+  abstract val runtimeCoords: org.gradle.api.provider.ListProperty<String>
+
+  @get:OutputFile
+  abstract val outputPomCopy: RegularFileProperty
+
+  @get:OutputFile
+  abstract val outputCoordsFile: RegularFileProperty
+
+  @TaskAction
+  fun generate() {
+    val pom = compilerPomFiles.singleFile
+    outputPomCopy.get().asFile.apply {
+      parentFile?.mkdirs()
+      writeBytes(pom.readBytes())
+    }
+    outputCoordsFile.get().asFile.apply {
+      parentFile?.mkdirs()
+      writeText(runtimeCoords.get().sorted().joinToString("\n"))
+    }
+  }
+}
+
+val compilerPomReportFile = layout.buildDirectory.file("art_compat/kotlin-compiler-embeddable.pom")
+val runtimeCoordsReportFile = layout.buildDirectory.file("art_compat/debug-runtime-coords.txt")
+val writeRuntimeClasspathCoords by tasks.registering(WriteRuntimeClasspathCoordsTask::class) {
+  compilerPomFiles.from(kotlinCompilerPom)
+  runtimeCoords.set(
+    configurations.named("debugRuntimeClasspath").flatMap { cfg ->
+      cfg.incoming.resolutionResult.rootComponent.map { root ->
+        val seen = linkedSetOf<String>()
+        val queue = ArrayDeque<org.gradle.api.artifacts.result.ResolvedComponentResult>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+          val comp = queue.removeFirst()
+          val mv = comp.moduleVersion
+          if (mv != null && seen.add("${mv.group}:${mv.name}:${mv.version}")) {
+            comp.dependencies.forEach { dep ->
+              if (dep is org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+                queue.add(dep.selected)
+              }
+            }
+          }
+        }
+        seen.toList()
+      }
+    }
+  )
+  outputPomCopy.set(compilerPomReportFile)
+  outputCoordsFile.set(runtimeCoordsReportFile)
 }
 
 android {
@@ -284,7 +546,10 @@ android {
 }
 
 tasks.withType<Test>().configureEach {
+  dependsOn(writeRuntimeClasspathCoords)
   maxHeapSize = "2g"
+  systemProperty("zip2apk.compilerPomPath", compilerPomReportFile.get().asFile.absolutePath)
+  systemProperty("zip2apk.runtimeCoordsPath", runtimeCoordsReportFile.get().asFile.absolutePath)
   val appUserM2 = file("/home/appuser/.m2/repository")
   if (appUserM2.isDirectory) {
     systemProperty("maven.repo.local", appUserM2.absolutePath)
@@ -339,7 +604,18 @@ dependencies {
   implementation(libs.ecj)
   implementation(libs.android.r8)
   kotlinCompilerRaw(libs.kotlin.compiler.embeddable)
+  kotlinCompilerPom("org.jetbrains.kotlin:kotlin-compiler-embeddable:${libs.versions.kotlin.get()}@pom")
+  kotlinCompilerDepJars("org.jetbrains.intellij.deps:trove4j:1.0.20200330")
+  kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-build-tools-api:${libs.versions.kotlin.get()}")
+  kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-script-runtime:${libs.versions.kotlin.get()}")
+  kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-daemon-embeddable:${libs.versions.kotlin.get()}")
+  kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-reflect:1.6.10")
+  kotlinCompilerDepJars(libs.kotlin.compose.compiler.plugin.embeddable)
+  kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-stdlib:${libs.versions.kotlin.get()}")
+  kotlinCompilerDepJars("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2")
+  kotlinCompilerDepJars("org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.6.3")
   implementation(files(patchedKotlinCompilerJar.get().asFile) { builtBy(patchKotlinCompilerForArt) })
+  implementation("org.jetbrains.intellij.deps:trove4j:1.0.20200330")
   implementation("org.jetbrains.kotlin:kotlin-build-tools-api:${libs.versions.kotlin.get()}")
   implementation("org.jetbrains.kotlin:kotlin-script-runtime:${libs.versions.kotlin.get()}")
   implementation("org.jetbrains.kotlin:kotlin-daemon-embeddable:${libs.versions.kotlin.get()}")

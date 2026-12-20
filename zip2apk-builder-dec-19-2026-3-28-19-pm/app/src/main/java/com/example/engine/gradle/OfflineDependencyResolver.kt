@@ -16,7 +16,8 @@ class OfflineDependencyResolver {
         val summary: String,
         val versionSubstitutions: List<String> = emptyList(),
         val missingKnownUnbundled: List<String> = emptyList(),
-        val ignoredDependencies: List<String> = emptyList()
+        val ignoredDependencies: List<String> = emptyList(),
+        val substitutionReasons: List<String> = emptyList()
     )
 
     companion object {
@@ -60,6 +61,117 @@ class OfflineDependencyResolver {
             }
             return hits.toList()
         }
+
+        private val STRICT_SINGLE_VERSION_REGEX = Regex("""^\[([^\[\],()\s]+)\]$""")
+
+        internal data class ParsedVersionSpec(
+            val raw: String,
+            val version: String,
+            val isStrict: Boolean
+        )
+
+        internal fun parseVersionSpec(rawVersion: String?): ParsedVersionSpec? {
+            val trimmed = rawVersion?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            val strictMatch = STRICT_SINGLE_VERSION_REGEX.matchEntire(trimmed)
+            return if (strictMatch != null) {
+                ParsedVersionSpec(raw = trimmed, version = strictMatch.groupValues[1].trim(), isStrict = true)
+            } else {
+                ParsedVersionSpec(raw = trimmed, version = trimmed, isStrict = false)
+            }
+        }
+
+        /**
+         * Returns a shared family key for tightly-coupled library suites whose artifacts must stay
+         * on one exact version (never mixed across versions inside the same build).
+         */
+        internal fun familyKeyOf(group: String, artifact: String): String? {
+            return when {
+                group == "com.google.android.gms" &&
+                    (artifact == "play-services-ads" ||
+                        artifact == "play-services-ads-lite" ||
+                        artifact == "play-services-ads-base" ||
+                        artifact == "play-services-ads-api") -> "gms-play-services-ads"
+                group == "androidx.compose.runtime" ||
+                    group == "androidx.compose.ui" ||
+                    group == "androidx.compose.foundation" ||
+                    group == "androidx.compose.animation" ||
+                    group == "androidx.compose.material" -> "androidx-compose-core"
+                else -> null
+            }
+        }
+
+        private fun majorVersionOf(version: String): Int? =
+            version.trim().substringBefore('-').substringBefore('+').substringBefore('.').toIntOrNull()
+
+        /**
+         * Only allows substituting a missing requested version with a bundled version for
+         * non-strict AndroidX (matching major / BOM) or Kotlin stdlib artifacts.
+         * Never substitutes strict `[x.y.z]` pins or Play Services / Firebase / third-party libs.
+         */
+        internal fun substitutionEligibility(
+            group: String,
+            artifact: String,
+            requestedSpec: ParsedVersionSpec,
+            bundledVersion: String
+        ): Pair<Boolean, String> {
+            if (requestedSpec.isStrict) {
+                return false to "strict/pinned version ${requestedSpec.raw} must not be substituted"
+            }
+            if (requestedSpec.version == bundledVersion) {
+                return true to "exact version match"
+            }
+            val isKotlinStdlib = group == "org.jetbrains.kotlin" && artifact.startsWith("kotlin-stdlib")
+            val isKotlinCoroutines = group == "org.jetbrains.kotlinx" && artifact.startsWith("kotlinx-coroutines-")
+            val isAndroidx = group.startsWith("androidx.")
+            if (!isAndroidx && !isKotlinStdlib && !isKotlinCoroutines) {
+                return false to "non-androidx dependency ($group:$artifact) must keep requested version ${requestedSpec.version}"
+            }
+            if (isKotlinStdlib) {
+                val cmp = compareVersionsAsc(bundledVersion, requestedSpec.version)
+                return if (cmp >= 0) {
+                    true to "compatible kotlin-stdlib upgrade to bundled $bundledVersion"
+                } else {
+                    false to "refused kotlin-stdlib downgrade from ${requestedSpec.version} to bundled $bundledVersion"
+                }
+            }
+            if (isKotlinCoroutines) {
+                val reqMajor = majorVersionOf(requestedSpec.version)
+                val bunMajor = majorVersionOf(bundledVersion)
+                val cmp = compareVersionsAsc(bundledVersion, requestedSpec.version)
+                return if (reqMajor != null && bunMajor != null && reqMajor == bunMajor && cmp >= 0) {
+                    true to "compatible kotlinx-coroutines major $bunMajor upgrade to bundled $bundledVersion"
+                } else {
+                    false to "refused kotlinx-coroutines change from ${requestedSpec.version} to bundled $bundledVersion"
+                }
+            }
+            val reqMajor = majorVersionOf(requestedSpec.version)
+            val bunMajor = majorVersionOf(bundledVersion)
+            val isBom = artifact.endsWith("-bom") || (reqMajor != null && reqMajor >= 2000) || (bunMajor != null && bunMajor >= 2000)
+            if (isBom) {
+                return true to "bundled AndroidX BOM $bundledVersion replaces ${requestedSpec.version}"
+            }
+            return if (reqMajor != null && bunMajor != null && reqMajor == bunMajor) {
+                true to "compatible bundled AndroidX major $bunMajor ($bundledVersion replaces ${requestedSpec.version})"
+            } else {
+                false to "incompatible major version (requested ${requestedSpec.version}, bundled $bundledVersion)"
+            }
+        }
+
+        private fun compareVersionsAsc(v1: String, v2: String): Int {
+            val p1 = v1.split('.', '-', '_')
+            val p2 = v2.split('.', '-', '_')
+            val max = maxOf(p1.size, p2.size)
+            for (i in 0 until max) {
+                val s1 = p1.getOrNull(i) ?: "0"
+                val s2 = p2.getOrNull(i) ?: "0"
+                val n1 = s1.toIntOrNull()
+                val n2 = s2.toIntOrNull()
+                val cmp = if (n1 != null && n2 != null) n1.compareTo(n2) else s1.compareTo(s2)
+                if (cmp != 0) return cmp
+            }
+            return 0
+        }
     }
 
     fun verifyOfflineDependencies(
@@ -93,9 +205,11 @@ class OfflineDependencyResolver {
         val resolvedGa = mutableSetOf<String>()
         val missing = linkedSetOf<String>()
         val substitutions = linkedSetOf<String>()
+        val substitutionReasons = linkedSetOf<String>()
         val ignored = linkedSetOf<String>()
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
+        val familyLockedVersions = mutableMapOf<String, String>()
         val effectiveMinSdk = projectInfo.minSdk ?: 24
 
         projectInfo.agpVersion?.let { agpVer ->
@@ -109,6 +223,14 @@ class OfflineDependencyResolver {
                 ignored.add("$dep (ignored: native multidex built into Android API 21+, minSdk=$effectiveMinSdk)")
             } else {
                 queue.add(dep)
+                val p = dep.split(":")
+                if (p.size >= 3) {
+                    val spec = parseVersionSpec(p[2])
+                    val fk = familyKeyOf(p[0], p[1])
+                    if (spec != null && fk != null && !p[0].startsWith("androidx.")) {
+                        familyLockedVersions.putIfAbsent(fk, spec.version)
+                    }
+                }
             }
         }
 
@@ -126,17 +248,46 @@ class OfflineDependencyResolver {
             val artifact = parts[1]
             if ("$group:$artifact" in resolvedGa) continue
 
-            val exactDir = if (parts.size >= 3) {
-                File(m2RepositoryDir, "${group.replace('.', '/')}/$artifact/${parts[2]}").takeIf {
+            val rawSpec = if (parts.size >= 3) parseVersionSpec(parts[2]) else null
+            val familyKey = familyKeyOf(group, artifact)
+            val lockedFamilyVer = familyKey?.let { familyLockedVersions[it] }
+            val effectiveSpec = when {
+                lockedFamilyVer != null -> ParsedVersionSpec(
+                    raw = rawSpec?.raw ?: lockedFamilyVer,
+                    version = lockedFamilyVer,
+                    isStrict = rawSpec?.isStrict == true || !group.startsWith("androidx.")
+                )
+                else -> rawSpec
+            }
+
+            val exactDir = if (effectiveSpec != null) {
+                File(m2RepositoryDir, "${group.replace('.', '/')}/$artifact/${effectiveSpec.version}").takeIf {
                     inspectArtifactDir(it).isComplete
                 }
             } else null
-            val versionDir = exactDir ?: findAnyVersionDir(m2RepositoryDir, group, artifact)
+
+            val candidateDir = exactDir ?: findAnyVersionDir(m2RepositoryDir, group, artifact)
+            val versionDir = when {
+                exactDir != null -> exactDir
+                candidateDir != null && effectiveSpec == null -> candidateDir
+                candidateDir != null && effectiveSpec != null -> {
+                    val (allowed, reason) = substitutionEligibility(group, artifact, effectiveSpec, candidateDir.name)
+                    if (allowed) {
+                        substitutions.add("$group:$artifact: requested ${effectiveSpec.raw} -> using bundled ${candidateDir.name}")
+                        substitutionReasons.add("$group:$artifact: ${effectiveSpec.raw} -> ${candidateDir.name} ($reason)")
+                        candidateDir
+                    } else {
+                        substitutionReasons.add("$group:$artifact: refused substitution ${effectiveSpec.raw} -> ${candidateDir.name} ($reason)")
+                        null
+                    }
+                }
+                else -> null
+            }
 
             if (versionDir != null) {
                 val ver = versionDir.name
-                if (exactDir == null && parts.size >= 3 && parts[2].isNotBlank() && parts[2] != ver) {
-                    substitutions.add("$group:$artifact: requested ${parts[2]} -> using bundled $ver")
+                if (familyKey != null) {
+                    familyLockedVersions.putIfAbsent(familyKey, ver)
                 }
                 val status = inspectArtifactDir(versionDir)
                 resolved.add("$group:$artifact:$ver")
@@ -147,7 +298,12 @@ class OfflineDependencyResolver {
                     if (trans !in visited) queue.add(trans)
                 }
             } else {
-                missing.add(if (parts.size == 2) "$coord (version unspecified / not cached)" else coord)
+                val missingCoord = when {
+                    effectiveSpec != null -> "$group:$artifact:${effectiveSpec.version}"
+                    parts.size == 2 -> "$coord (version unspecified / not cached)"
+                    else -> coord
+                }
+                missing.add(missingCoord)
             }
         }
 
@@ -175,7 +331,8 @@ class OfflineDependencyResolver {
             summary = summary,
             versionSubstitutions = substitutions.toList(),
             missingKnownUnbundled = unbundledHints,
-            ignoredDependencies = ignored.toList()
+            ignoredDependencies = ignored.toList(),
+            substitutionReasons = substitutionReasons.toList()
         )
     }
 
@@ -285,87 +442,10 @@ class OfflineDependencyResolver {
         projectGroup: String,
         projectVersion: String
     ): List<String> {
-        val deps = mutableListOf<String>()
-        val props = mutableMapOf(
-            "project.groupId" to projectGroup,
-            "project.version" to projectVersion
-        )
-        runCatching {
-            val parser = Xml.newPullParser()
-            parser.setInput(StringReader(pomFile.readText(Charsets.UTF_8)))
-            var event = parser.eventType
-            var currentTag = ""
-            var inDependencies = false
-            var inDependency = false
-            var inDependencyManagement = false
-            var inProperties = false
-
-            var g: String? = null
-            var a: String? = null
-            var v: String? = null
-            var scope: String? = null
-            var optional: String? = null
-
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        currentTag = parser.name
-                        when (currentTag) {
-                            "properties" -> inProperties = true
-                            "dependencyManagement" -> inDependencyManagement = true
-                            "dependencies" -> if (!inDependencyManagement) inDependencies = true
-                            "dependency" -> if (inDependencies && !inDependencyManagement) {
-                                inDependency = true
-                                g = null; a = null; v = null; scope = null; optional = null
-                            }
-                        }
-                    }
-                    XmlPullParser.TEXT -> {
-                        val txt = parser.text?.trim().orEmpty()
-                        if (txt.isNotBlank()) {
-                            if (inProperties && currentTag != "properties") {
-                                props[currentTag] = txt
-                            } else if (inDependency) {
-                                when (currentTag) {
-                                    "groupId" -> g = txt
-                                    "artifactId" -> a = txt
-                                    "version" -> v = txt
-                                    "scope" -> scope = txt
-                                    "optional" -> optional = txt
-                                }
-                            }
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        when (parser.name) {
-                            "properties" -> inProperties = false
-                            "dependencyManagement" -> inDependencyManagement = false
-                            "dependencies" -> if (!inDependencyManagement) inDependencies = false
-                            "dependency" -> if (inDependency) {
-                                inDependency = false
-                                val effScope = scope?.lowercase() ?: "compile"
-                                val isOpt = optional.equals("true", ignoreCase = true)
-                                if ((effScope == "compile" || effScope == "runtime") && !isOpt) {
-                                    val rg = resolveProps(g, props)
-                                    val ra = resolveProps(a, props)
-                                    val rv = resolveProps(v, props)
-                                    if (!rg.isNullOrBlank() && !ra.isNullOrBlank()) {
-                                        if (!rv.isNullOrBlank() && !rv.contains("$")) {
-                                            deps.add("$rg:$ra:$rv")
-                                        } else {
-                                            deps.add("$rg:$ra")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        currentTag = ""
-                    }
-                }
-                event = parser.next()
-            }
-        }
-        return deps
+        return runCatching {
+            val xml = pomFile.readText(Charsets.UTF_8)
+            OnlineMavenFetcher.parsePomMetadata(xml, projectGroup, projectVersion).compileDeps
+        }.getOrDefault(emptyList())
     }
 
     private fun resolveProps(raw: String?, props: Map<String, String>): String? {
@@ -400,7 +480,9 @@ class OfflineDependencyResolver {
         /** Extracted AAR AndroidManifest.xml files (including manifest-only AARs without res/) for merging. */
         val aarManifestFiles: List<File> = emptyList(),
         /** Dependencies intentionally skipped (e.g. androidx.multidex on minSdk >= 21). */
-        val ignoredDependencies: List<String> = emptyList()
+        val ignoredDependencies: List<String> = emptyList(),
+        /** Human-readable reasons for every allowed or refused version substitution. */
+        val substitutionReasons: List<String> = emptyList()
     )
 
     fun resolveForInProcessBuild(
@@ -524,6 +606,8 @@ class OfflineDependencyResolver {
 
         val bomVersions = mutableMapOf<String, String>()
         val substitutions = linkedSetOf<String>()
+        val substitutionReasons = linkedSetOf<String>()
+        val familyLockedVersions = mutableMapOf<String, String>()
         val initialDeps = mutableListOf<String>()
         projectInfo.declaredDependencies
             .map { it.removePrefix("platform(").trim('"', '\'', ')', ' ') }
@@ -532,24 +616,48 @@ class OfflineDependencyResolver {
                     ignoredDependencies.add("$coord (ignored: native multidex built into Android API 21+, minSdk=$effectiveMinSdk)")
                 } else {
                     initialDeps.add(coord)
+                    val p = coord.split(":")
+                    if (p.size >= 3) {
+                        val spec = parseVersionSpec(p[2])
+                        val fk = familyKeyOf(p[0], p[1])
+                        if (spec != null && fk != null && !p[0].startsWith("androidx.")) {
+                            familyLockedVersions.putIfAbsent(fk, spec.version)
+                        }
+                    }
                 }
             }
-        if (projectInfo.kotlinFileCount > 0 && initialDeps.none { it.startsWith("org.jetbrains.kotlin:kotlin-stdlib") }) {
+        if (projectInfo.kotlinFileCount > 0 && initialDeps.none {
+                it == "org.jetbrains.kotlin:kotlin-stdlib" || it.startsWith("org.jetbrains.kotlin:kotlin-stdlib:")
+            }) {
             initialDeps.add("org.jetbrains.kotlin:kotlin-stdlib")
         }
         initialDeps.forEach { coord ->
             val parts = coord.split(":")
             if (parts.size >= 2) {
-                val exactDir = if (parts.size >= 3 && parts[2].isNotBlank()) {
+                val rawSpec = if (parts.size >= 3) parseVersionSpec(parts[2]) else null
+                val exactDir = if (rawSpec != null) {
                     repoDirs.firstNotNullOfOrNull { root ->
-                        File(root, "${parts[0].replace('.', '/')}/${parts[1]}/${parts[2]}").takeIf { it.isDirectory }
+                        File(root, "${parts[0].replace('.', '/')}/${parts[1]}/${rawSpec.version}").takeIf { it.isDirectory }
                     }
                 } else null
-                val verDir = exactDir ?: repoDirs.firstNotNullOfOrNull { root ->
+                val candidateDir = exactDir ?: repoDirs.firstNotNullOfOrNull { root ->
                     findAnyVersionDir(root, parts[0], parts[1])
                 }
-                if (verDir != null && exactDir == null && parts.size >= 3 && parts[2].isNotBlank() && parts[2] != verDir.name) {
-                    substitutions.add("${parts[0]}:${parts[1]}: requested ${parts[2]} -> using bundled ${verDir.name}")
+                val verDir = when {
+                    exactDir != null -> exactDir
+                    candidateDir != null && rawSpec == null -> candidateDir
+                    candidateDir != null && rawSpec != null -> {
+                        val (allowed, reason) = substitutionEligibility(parts[0], parts[1], rawSpec, candidateDir.name)
+                        if (allowed) {
+                            substitutions.add("${parts[0]}:${parts[1]}: requested ${rawSpec.raw} -> using bundled ${candidateDir.name}")
+                            substitutionReasons.add("${parts[0]}:${parts[1]}: ${rawSpec.raw} -> ${candidateDir.name} ($reason)")
+                            candidateDir
+                        } else {
+                            substitutionReasons.add("${parts[0]}:${parts[1]}: refused substitution ${rawSpec.raw} -> ${candidateDir.name} ($reason)")
+                            null
+                        }
+                    }
+                    else -> null
                 }
                 val pom = verDir?.listFiles()?.firstOrNull { it.extension == "pom" }
                 val isBom = pom != null && runCatching {
@@ -589,25 +697,53 @@ class OfflineDependencyResolver {
             val artifact = parts[1]
             if ("$group:$artifact" in resolvedGa) continue
 
-            val exactDir = if (parts.size >= 3 && parts[2].isNotBlank()) {
+            val rawSpec = if (parts.size >= 3) parseVersionSpec(parts[2]) else null
+            val familyKey = familyKeyOf(group, artifact)
+            val lockedFamilyVer = familyKey?.let { familyLockedVersions[it] }
+            val effectiveSpec = when {
+                lockedFamilyVer != null -> ParsedVersionSpec(
+                    raw = rawSpec?.raw ?: lockedFamilyVer,
+                    version = lockedFamilyVer,
+                    isStrict = rawSpec?.isStrict == true || !group.startsWith("androidx.")
+                )
+                else -> rawSpec
+            }
+
+            val exactDir = if (effectiveSpec != null) {
                 repoDirs.firstNotNullOfOrNull { root ->
-                    File(root, "${group.replace('.', '/')}/$artifact/${parts[2]}").takeIf {
+                    File(root, "${group.replace('.', '/')}/$artifact/${effectiveSpec.version}").takeIf {
                         inspectArtifactDir(it).isComplete
                     }
                 }
             } else null
-            val versionDir = exactDir ?: repoDirs.firstNotNullOfOrNull { root ->
+            val candidateDir = exactDir ?: repoDirs.firstNotNullOfOrNull { root ->
                 findAnyVersionDir(root, group, artifact)
+            }
+            val versionDir = when {
+                exactDir != null -> exactDir
+                candidateDir != null && effectiveSpec == null -> candidateDir
+                candidateDir != null && effectiveSpec != null -> {
+                    val (allowed, reason) = substitutionEligibility(group, artifact, effectiveSpec, candidateDir.name)
+                    if (allowed) {
+                        substitutions.add("$group:$artifact: requested ${effectiveSpec.raw} -> using bundled ${candidateDir.name}")
+                        substitutionReasons.add("$group:$artifact: ${effectiveSpec.raw} -> ${candidateDir.name} ($reason)")
+                        candidateDir
+                    } else {
+                        substitutionReasons.add("$group:$artifact: refused substitution ${effectiveSpec.raw} -> ${candidateDir.name} ($reason)")
+                        null
+                    }
+                }
+                else -> null
             }
 
             if (versionDir == null) {
-                missing.add(coord)
+                missing.add(if (effectiveSpec != null) "$group:$artifact:${effectiveSpec.version}" else coord)
                 continue
             }
 
             val ver = versionDir.name
-            if (exactDir == null && parts.size >= 3 && parts[2].isNotBlank() && parts[2] != ver) {
-                substitutions.add("$group:$artifact: requested ${parts[2]} -> using bundled $ver")
+            if (familyKey != null) {
+                familyLockedVersions.putIfAbsent(familyKey, ver)
             }
             val files = versionDir.listFiles().orEmpty()
             val moduleFile = files.firstOrNull { it.extension == "module" }
@@ -694,7 +830,8 @@ class OfflineDependencyResolver {
             missingKnownUnbundled = unbundledHints,
             aarProguardFiles = aarProguardFiles.toList(),
             aarManifestFiles = aarManifestFiles.toList(),
-            ignoredDependencies = ignoredDependencies.toList()
+            ignoredDependencies = ignoredDependencies.toList(),
+            substitutionReasons = substitutionReasons.toList()
         )
     }
 
@@ -766,55 +903,10 @@ class OfflineDependencyResolver {
     }
 
     private fun parseBomManagedVersions(pomFile: File): Map<String, String> {
-        val result = mutableMapOf<String, String>()
-        runCatching {
-            val parser = Xml.newPullParser()
-            parser.setInput(StringReader(pomFile.readText(Charsets.UTF_8)))
-            var event = parser.eventType
-            var inDepMgmt = false
-            var inDep = false
-            var tag = ""
-            var g: String? = null
-            var a: String? = null
-            var v: String? = null
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        tag = parser.name
-                        if (tag == "dependencyManagement") inDepMgmt = true
-                        else if (tag == "dependency" && inDepMgmt) {
-                            inDep = true
-                            g = null; a = null; v = null
-                        }
-                    }
-                    XmlPullParser.TEXT -> if (inDep) {
-                        val t = parser.text?.trim().orEmpty()
-                        when (tag) {
-                            "groupId" -> g = t
-                            "artifactId" -> a = t
-                            "version" -> v = t
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        when (parser.name) {
-                            "dependencyManagement" -> inDepMgmt = false
-                            "dependency" -> if (inDep) {
-                                inDep = false
-                                val rg = g
-                                val ra = a
-                                val rv = v
-                                if (!rg.isNullOrBlank() && !ra.isNullOrBlank() && !rv.isNullOrBlank() && !rv.contains("$")) {
-                                    result["$rg:$ra"] = rv
-                                }
-                            }
-                        }
-                        tag = ""
-                    }
-                }
-                event = parser.next()
-            }
-        }
-        return result
+        return runCatching {
+            val xml = pomFile.readText(Charsets.UTF_8)
+            OnlineMavenFetcher.parsePomMetadata(xml, "", "").managedVersions
+        }.getOrDefault(emptyMap())
     }
 
     private fun selectAndroidModuleVariants(moduleFile: File): List<org.json.JSONObject> {

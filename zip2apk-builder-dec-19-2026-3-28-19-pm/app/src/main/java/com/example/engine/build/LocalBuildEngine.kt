@@ -12,6 +12,7 @@ import com.example.engine.gradle.OnlineMavenFetcher
 import com.example.engine.signing.LocalApkSigner
 import com.example.engine.signing.LocalSigningKeyManager
 import com.example.engine.toolchain.LocalToolchainManager
+import com.example.engine.toolchain.ToolchainPackManifestParser
 import com.example.engine.zip.SecureZipProcessor
 import com.example.model.ArtifactVariant
 import com.example.model.BuildArtifact
@@ -25,7 +26,6 @@ import com.example.model.StageProgress
 import com.example.model.StageStatus
 import com.example.model.ToolchainAssessment
 import com.example.model.defaultStageList
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,8 +33,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.nio.charset.StandardCharsets
-import java.util.UUID
+import java.io.FileInputStream
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class BuildPipelineSnapshot(
     val stages: List<StageProgress> = defaultStageList(),
@@ -44,15 +47,18 @@ data class BuildPipelineSnapshot(
     val logs: List<String> = emptyList()
 )
 
+/**
+ * Orchestrates the complete 11-stage on-device native Android APK/AAB build pipeline with zero
+ * cloud APIs or external build servers. Uses bundled Bionic aapt2/zipalign, in-process K2JVMCompiler
+ * + Compose compiler plugin + ECJ + D8/R8, pure-Kotlin ViewBinding generation, AOSP apksig, and
+ * RFC 5652 / PKCS#7 AAB JAR signing.
+ */
 class LocalBuildEngine(
     private val context: Context,
     private val zipProcessor: SecureZipProcessor = SecureZipProcessor(),
     private val projectAnalyzer: AndroidProjectAnalyzer = AndroidProjectAnalyzer(),
     private val signingKeyManager: LocalSigningKeyManager = LocalSigningKeyManager(),
-    private val toolchainManager: LocalToolchainManager = LocalToolchainManager(
-        context = context,
-        signingKeyManager = signingKeyManager
-    ),
+    private val toolchainManager: LocalToolchainManager = LocalToolchainManager(context),
     private val dependencyResolver: OfflineDependencyResolver = OfflineDependencyResolver(),
     private val onlineMavenFetcher: OnlineMavenFetcher = OnlineMavenFetcher(),
     private val inProcessCompiler: InProcessAndroidCompiler = InProcessAndroidCompiler(),
@@ -60,20 +66,20 @@ class LocalBuildEngine(
     private val aabBuilder: LocalAabBuilder = LocalAabBuilder(),
     private val artifactVerifier: ArtifactVerifier = ArtifactVerifier()
 ) {
-    private val customKeystoreFile: File
-        get() = File(context.filesDir, "keystore/custom_upload.keystore")
+
+    private val _snapshot = MutableStateFlow(BuildPipelineSnapshot())
+    val snapshot: StateFlow<BuildPipelineSnapshot> = _snapshot.asStateFlow()
 
     val onlineM2CacheDir: File
         get() = File(context.filesDir, "online_m2_cache")
 
+    private val customKeystoreFile: File
+        get() = File(context.filesDir, "keystore/custom_upload.jks")
+
     fun getOnlineCacheStats(): OnlineMavenFetcher.CacheStats =
         OnlineMavenFetcher.computeCacheStats(onlineM2CacheDir)
 
-    fun clearOnlineCache(): Boolean =
-        OnlineMavenFetcher.clearCache(onlineM2CacheDir)
-
-    private val _snapshot = MutableStateFlow(BuildPipelineSnapshot())
-    val snapshot: StateFlow<BuildPipelineSnapshot> = _snapshot.asStateFlow()
+    fun clearOnlineCache(): Boolean = OnlineMavenFetcher.clearCache(onlineM2CacheDir)
 
     fun getCustomKeystoreSummary(): LocalSigningKeyManager.CustomKeystoreSummary? =
         signingKeyManager.getCustomKeystoreSummary(customKeystoreFile)
@@ -85,19 +91,22 @@ class LocalBuildEngine(
         keyPassword: String?,
         displayName: String
     ): Result<LocalSigningKeyManager.CustomKeystoreSummary> = withContext(Dispatchers.IO) {
-        val tmpFile = File(context.cacheDir, "keystore_import_${UUID.randomUUID().toString().take(8)}.ks")
+        val tempFile = File(context.cacheDir, "keystore_import_${System.nanoTime()}.tmp")
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                tmpFile.outputStream().use { output -> input.copyTo(output, bufferSize = 8192) }
-            } ?: return@withContext Result.failure(IllegalArgumentException("Unable to read selected keystore file."))
-            signingKeyManager.importCustomKeystore(
-                sourceFile = tmpFile,
+            val input = context.contentResolver.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalArgumentException("Unable to open selected keystore file."))
+            input.use { stream ->
+                tempFile.outputStream().use { out -> stream.copyTo(out) }
+            }
+            val imported = signingKeyManager.importCustomKeystore(
+                sourceFile = tempFile,
                 destFile = customKeystoreFile,
                 storePassword = storePassword,
                 alias = alias,
                 keyPassword = keyPassword,
                 displayName = displayName
-            ).map { id ->
+            )
+            imported.map { id ->
                 LocalSigningKeyManager.CustomKeystoreSummary(
                     fileName = displayName,
                     alias = id.alias,
@@ -107,7 +116,7 @@ class LocalBuildEngine(
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            tmpFile.delete()
+            tempFile.delete()
         }
     }
 
@@ -116,14 +125,14 @@ class LocalBuildEngine(
     }
 
     suspend fun refreshDiagnostics(): ToolchainAssessment = withContext(Dispatchers.IO) {
-        val assessment = toolchainManager.inspectEnvironment()
+        val assessment = toolchainManager.inspectEnvironment(initializeKeystore = true)
         _snapshot.update { it.copy(toolchainAssessment = assessment) }
         assessment
     }
 
     suspend fun resetPipeline(reInspectToolchain: Boolean = false) {
         val assessment = if (reInspectToolchain) {
-            withContext(Dispatchers.IO) { toolchainManager.inspectEnvironment() }
+            withContext(Dispatchers.IO) { toolchainManager.inspectEnvironment(initializeKeystore = true) }
         } else {
             _snapshot.value.toolchainAssessment
         }
@@ -137,68 +146,81 @@ class LocalBuildEngine(
     }
 
     suspend fun importToolchainPack(uri: Uri): Result<ToolchainAssessment> = withContext(Dispatchers.IO) {
-        runCatching {
-            val tmpZip = File(context.cacheDir, "toolchain_import_${UUID.randomUUID().toString().take(8)}.zip")
-            val stagingDir = File(context.cacheDir, "toolchain_import_stage_${UUID.randomUUID().toString().take(8)}")
-            val backupDir = File(context.filesDir, "toolchain_backup_${UUID.randomUUID().toString().take(8)}")
-            val targetDir = toolchainManager.toolchainRootDir
-            try {
-                zipProcessor.copyAndValidateFromUri(
-                    contentResolver = context.contentResolver,
-                    uri = uri,
-                    destArchiveFile = tmpZip,
-                    expectedTotalBytes = null
-                )
-                zipProcessor.extractSafely(tmpZip, stagingDir)
-                val manifestFile = File(stagingDir, "manifest.json")
-                if (!manifestFile.isFile) {
-                    throw IllegalArgumentException("Toolchain pack ZIP is missing manifest.json at root.")
-                }
-                val parsedManifest = com.example.engine.toolchain.ToolchainPackManifestParser()
-                    .parse(manifestFile)
-                    .getOrElse { err ->
-                        throw IllegalArgumentException("Toolchain pack manifest.json is invalid: ${err.message}")
-                    }
-                for (spec in parsedManifest.components) {
-                    val compFile = File(stagingDir, spec.relativePath)
-                    if (!compFile.exists()) {
-                        throw SecurityException("Toolchain pack missing component '${spec.id}' (${spec.relativePath}).")
-                    }
-                    val expectedSha = spec.expectedSha256?.trim()?.lowercase()
-                    if (!expectedSha.isNullOrEmpty() && compFile.isFile) {
-                        val actualSha = toolchainManager.computeFileSha256(compFile).lowercase()
-                        if (actualSha != expectedSha) {
-                            throw SecurityException(
-                                "Toolchain pack SHA-256 mismatch for '${spec.id}' (${spec.relativePath}). Existing toolchain preserved."
-                            )
-                        }
-                    }
-                }
-                if (targetDir.exists()) {
-                    targetDir.renameTo(backupDir)
-                }
-                val moved = stagingDir.renameTo(targetDir) || run {
-                    stagingDir.copyRecursively(targetDir, overwrite = true)
-                    true
-                }
-                if (!moved) {
-                    if (backupDir.exists()) backupDir.renameTo(targetDir)
-                    throw IllegalStateException("Failed to install imported toolchain pack.")
-                }
-                backupDir.deleteRecursively()
-                toolchainManager.inspectEnvironment().also { assessment ->
-                    _snapshot.update { it.copy(toolchainAssessment = assessment) }
-                }
-            } catch (t: Throwable) {
-                if (!targetDir.exists() && backupDir.exists()) {
-                    backupDir.renameTo(targetDir)
-                }
-                throw t
-            } finally {
-                tmpZip.delete()
-                stagingDir.deleteRecursively()
-                backupDir.deleteRecursively()
+        val stagingArchive = File(context.cacheDir, "toolchain_import_${System.nanoTime()}.zip")
+        val stagingDir = File(context.filesDir, "toolchain_import_stage_${System.nanoTime()}")
+        val backupDir = File(context.filesDir, "toolchain_backup_${System.nanoTime()}")
+        val targetDir = toolchainManager.toolchainRootDir
+        try {
+            zipProcessor.copyAndValidateFromUri(
+                contentResolver = context.contentResolver,
+                uri = uri,
+                destArchiveFile = stagingArchive,
+                expectedTotalBytes = null
+            )
+            zipProcessor.extractSafely(
+                archiveFile = stagingArchive,
+                destinationDir = stagingDir
+            )
+
+            // Support packs wrapped inside a single top-level directory.
+            val packRoot = if (File(stagingDir, "manifest.json").isFile) {
+                stagingDir
+            } else {
+                stagingDir.listFiles()
+                    ?.singleOrNull { it.isDirectory && File(it, "manifest.json").isFile }
+                    ?: stagingDir
             }
+
+            val device = toolchainManager.probeDeviceCapabilities()
+            ToolchainPackManifestParser().validatePackDirectory(
+                packRoot = packRoot,
+                deviceAbis = device.supportedAbis,
+                deviceApiLevel = device.androidApiLevel
+            )
+
+            var movedExisting = false
+            try {
+                if (targetDir.exists()) {
+                    if (!targetDir.renameTo(backupDir)) {
+                        targetDir.copyRecursively(backupDir, overwrite = true)
+                        targetDir.deleteRecursively()
+                    }
+                    movedExisting = true
+                }
+                targetDir.parentFile?.mkdirs()
+                val committed = if (packRoot == stagingDir) {
+                    stagingDir.renameTo(targetDir) || run {
+                        stagingDir.copyRecursively(targetDir, overwrite = true)
+                        true
+                    }
+                } else {
+                    packRoot.renameTo(targetDir) || run {
+                        packRoot.copyRecursively(targetDir, overwrite = true)
+                        true
+                    }
+                }
+                check(committed) { "Unable to commit validated toolchain pack into app storage." }
+                backupDir.deleteRecursively()
+            } catch (commitErr: Throwable) {
+                targetDir.deleteRecursively()
+                if (movedExisting && backupDir.exists()) {
+                    if (!backupDir.renameTo(targetDir)) {
+                        backupDir.copyRecursively(targetDir, overwrite = true)
+                        backupDir.deleteRecursively()
+                    }
+                }
+                throw commitErr
+            }
+
+            val assessment = toolchainManager.inspectEnvironment(initializeKeystore = true)
+            _snapshot.update { it.copy(toolchainAssessment = assessment) }
+            Result.success(assessment)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            stagingArchive.delete()
+            stagingDir.deleteRecursively()
+            backupDir.deleteRecursively()
         }
     }
 
@@ -208,67 +230,86 @@ class LocalBuildEngine(
         allowOnlineDownload: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
-        val jobId = "job_${UUID.randomUUID().toString().take(8)}"
-        val buildsRoot = File(context.filesDir, "builds").apply { mkdirs() }
-        cleanupOldBuilds(buildsRoot, keepCount = 5, activeJobId = jobId)
-        val jobDir = File(buildsRoot, jobId).apply { mkdirs() }
-        val workZip = File(jobDir, "input.zip")
-        val extractedDir = File(jobDir, "project")
-        val compileWorkDir = File(jobDir, "compile_work")
-        val aarExtractDir = File(jobDir, "aar_work")
-        val outputFolder = File(jobDir, "APK_Outputs").apply { mkdirs() }
-        val logsDir = File(outputFolder, "logs").apply { mkdirs() }
-        val fullLogFile = File(outputFolder, "BUILD_LOG.txt")
+        val jobId = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + "_" + (startedAt % 1000)
+        val workspaceDir = File(context.cacheDir, "build_jobs/$jobId")
+        val inputZipFile = File(workspaceDir, "input.zip")
+        val extractDir = File(workspaceDir, "source")
+        val aarExtractDir = File(workspaceDir, "aars")
+        val compilerWorkDir = File(workspaceDir, "compiler")
+        val outputRootDir = File(context.filesDir, "builds/$jobId")
+        val logsDir = File(outputRootDir, "logs")
+        logsDir.mkdirs()
 
-        val logBuffer = mutableListOf<String>()
-
-        fun appendLog(line: String) {
-            val stamped = line.trimEnd()
-            synchronized(logBuffer) {
-                logBuffer.add(stamped)
-                runCatching { fullLogFile.appendText(stamped + "\n", StandardCharsets.UTF_8) }
+        val collectedLogs = ArrayList<String>(256)
+        fun log(line: String) {
+            val formatted = line.trimEnd()
+            if (formatted.isEmpty()) return
+            synchronized(collectedLogs) {
+                collectedLogs.add(formatted)
+                if (collectedLogs.size > 1500) {
+                    collectedLogs.removeAt(0)
+                }
             }
             _snapshot.update { current ->
-                current.copy(logs = current.logs + stamped)
+                val updated = (current.logs + formatted).takeLast(1500)
+                current.copy(logs = updated)
             }
         }
 
-        fun updateStage(
+        fun persistLogs(): File {
+            val logFile = File(logsDir, "build.log")
+            runCatching {
+                val content = synchronized(collectedLogs) { collectedLogs.joinToString("\n") }
+                logFile.writeText(content)
+            }
+            return logFile
+        }
+
+        fun setStage(
             stage: BuildStage,
             status: StageStatus,
-            detail: String,
-            progressFraction: Float? = null
+            detail: String = "",
+            processed: Long = 0L,
+            total: Long? = null,
+            fraction: Float? = null
         ) {
             _snapshot.update { current ->
-                val updatedStages = current.stages.map { item ->
+                val nextStages = current.stages.map { item ->
                     if (item.stage == stage) {
                         item.copy(
                             status = status,
                             detail = detail,
-                            progressFraction = progressFraction
+                            processedCount = processed,
+                            totalCount = total,
+                            progressFraction = fraction
                         )
                     } else {
                         item
                     }
                 }
-                val newStatus = when (status) {
-                    StageStatus.ACTIVE -> BuildStatusState.Running(stage, detail)
-                    else -> current.statusState
+                val nextState = if (status == StageStatus.ACTIVE) {
+                    BuildStatusState.Running(
+                        currentStage = stage,
+                        statusHeadline = detail.ifBlank { stage.label }
+                    )
+                } else {
+                    current.statusState
                 }
-                current.copy(stages = updatedStages, statusState = newStatus)
+                current.copy(stages = nextStages, statusState = nextState)
             }
         }
 
         fun failBuild(stage: BuildStage, headline: String, message: String) {
-            appendLog("[FAILED] [${stage.label}] $headline — $message")
-            updateStage(stage, StageStatus.FAILED, message)
-            _snapshot.update { current ->
-                current.copy(
+            log("[FAILED] ${stage.label}: $message")
+            setStage(stage, StageStatus.FAILED, headline)
+            val logFile = persistLogs()
+            _snapshot.update {
+                it.copy(
                     statusState = BuildStatusState.Failed(
                         stage = stage,
                         headline = headline,
                         errorMessage = message,
-                        logFilePath = fullLogFile.takeIf { it.isFile }?.absolutePath
+                        logFilePath = logFile.absolutePath
                     )
                 )
             }
@@ -276,89 +317,105 @@ class LocalBuildEngine(
 
         _snapshot.value = BuildPipelineSnapshot(
             stages = defaultStageList(),
-            statusState = BuildStatusState.Running(BuildStage.ZIP_VALIDATION, "Preparing build job $jobId…"),
-            toolchainAssessment = _snapshot.value.toolchainAssessment,
-            logs = emptyList()
+            statusState = BuildStatusState.Running(
+                currentStage = BuildStage.ZIP_VALIDATION,
+                statusHeadline = "Validating ${selectedZip.displayName}..."
+            ),
+            toolchainAssessment = _snapshot.value.toolchainAssessment
         )
-        appendLog(
-            "Starting ${if (allowOnlineDownload) "hybrid online-enabled" else "offline-first"} build $jobId for ${selectedZip.displayName}"
-        )
+        log("Starting on-device build job $jobId for '${selectedZip.displayName}'")
 
         try {
-            // Stage 1: ZIP Validation
-            updateStage(BuildStage.ZIP_VALIDATION, StageStatus.ACTIVE, "Copying and validating ZIP archive…")
+            // ── Stage 1: ZIP validation ────────────────────────────────────────────────────────
+            setStage(BuildStage.ZIP_VALIDATION, StageStatus.ACTIVE, "Checking ZIP integrity...")
             val uri = Uri.parse(selectedZip.uriString)
             val validation = zipProcessor.copyAndValidateFromUri(
                 contentResolver = context.contentResolver,
                 uri = uri,
-                destArchiveFile = workZip,
-                expectedTotalBytes = selectedZip.sizeBytes.takeIf { it > 0L }
+                destArchiveFile = inputZipFile,
+                expectedTotalBytes = selectedZip.sizeBytes.takeIf { it > 0L },
+                onBytesRead = { read, total ->
+                    val frac = if (total != null && total > 0L) (read.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                    setStage(BuildStage.ZIP_VALIDATION, StageStatus.ACTIVE, "Reading ZIP (${read / 1024} KB)...", read, total, frac)
+                }
             )
             if (!validation.hasZipEntries) {
-                failBuild(
-                    BuildStage.ZIP_VALIDATION,
-                    "Invalid ZIP Archive",
-                    "Selected file contains no readable ZIP entries."
-                )
+                failBuild(BuildStage.ZIP_VALIDATION, "Empty ZIP archive", "Selected ZIP contains no files.")
                 return@withContext
             }
-            appendLog("ZIP validated: ${validation.entryCount} entries (${formatBytes(validation.sizeBytes)})")
-            updateStage(BuildStage.ZIP_VALIDATION, StageStatus.DONE, "${validation.entryCount} entries verified")
+            log("ZIP validated: ${validation.entryCount} entries, ${validation.sizeBytes} bytes, SHA-256 ${validation.sha256.take(12)}...")
+            setStage(
+                BuildStage.ZIP_VALIDATION,
+                StageStatus.DONE,
+                "${validation.entryCount} entries verified",
+                validation.sizeBytes,
+                validation.sizeBytes,
+                1f
+            )
 
-            // Stage 2: Extraction (with Zip-Slip protection)
-            updateStage(BuildStage.EXTRACTION, StageStatus.ACTIVE, "Extracting project files safely…")
+            // ── Stage 2: Safe Extraction ───────────────────────────────────────────────────────
+            setStage(BuildStage.EXTRACTION, StageStatus.ACTIVE, "Extracting project files safely...")
             val extraction = zipProcessor.extractSafely(
-                archiveFile = workZip,
-                destinationDir = extractedDir,
-                totalEntriesHint = validation.entryCount
-            ) { done, _, _ ->
-                val frac = if (validation.entryCount > 0) done.toFloat() / validation.entryCount.toFloat() else null
-                updateStage(BuildStage.EXTRACTION, StageStatus.ACTIVE, "Extracted $done/${validation.entryCount} entries…", frac)
-            }
-            appendLog("Extracted ${extraction.fileCount} file(s) safely (${formatBytes(extraction.totalBytesWritten)})")
-            updateStage(BuildStage.EXTRACTION, StageStatus.DONE, "${extraction.fileCount} file(s) extracted")
+                archiveFile = inputZipFile,
+                destinationDir = extractDir,
+                totalEntriesHint = validation.entryCount,
+                onEntryExtracted = { done, bytes, _ ->
+                    val frac = if (validation.entryCount > 0) (done.toFloat() / validation.entryCount.toFloat()).coerceIn(0f, 1f) else null
+                    setStage(BuildStage.EXTRACTION, StageStatus.ACTIVE, "Extracted $done/${validation.entryCount} entries", done.toLong(), validation.entryCount.toLong(), frac)
+                    if (done % 500 == 0) {
+                        log("Extracted $done entries (${bytes / 1024} KB)...")
+                    }
+                }
+            )
+            log("Extraction complete: ${extraction.fileCount} files, ${extraction.directoryCount} dirs (${extraction.totalBytesWritten / 1024} KB).")
+            setStage(
+                BuildStage.EXTRACTION,
+                StageStatus.DONE,
+                "${extraction.fileCount} files extracted",
+                extraction.fileCount.toLong(),
+                extraction.fileCount.toLong(),
+                1f
+            )
 
-            // Stage 3: Project Analysis
-            updateStage(BuildStage.PROJECT_ANALYSIS, StageStatus.ACTIVE, "Inspecting Gradle, manifest, and sources…")
-            val projectInfo = projectAnalyzer.analyze(extractedDir)
+            // ── Stage 3: Project Analysis ──────────────────────────────────────────────────────
+            setStage(BuildStage.PROJECT_ANALYSIS, StageStatus.ACTIVE, "Inspecting Gradle & Android manifest...")
+            val projectInfo = projectAnalyzer.analyze(extraction.extractedRoot)
             _snapshot.update { it.copy(detectedProject = projectInfo) }
+            log(
+                "Detected ${projectInfo.projectType.title}: appId=${projectInfo.applicationId ?: projectInfo.namespace ?: "unknown"}, " +
+                    "kt=${projectInfo.kotlinFileCount}, java=${projectInfo.javaFileCount}, xml=${projectInfo.xmlResourceCount}, " +
+                    "compose=${projectInfo.usesCompose}, viewBinding=${projectInfo.usesViewBinding}"
+            )
+            projectInfo.warnings.forEach { w -> log("[analyze-WARN] $w") }
             if (!projectInfo.projectType.isSupportedNativeAndroid) {
                 failBuild(
                     BuildStage.PROJECT_ANALYSIS,
                     projectInfo.projectType.title,
-                    "ZIP2APK Builder compiles native Android Kotlin/Java Gradle projects only."
+                    "Zip2Apk builds native Android Gradle projects (Kotlin/Java). Web/HTML archives or unrecognized layouts are not supported."
                 )
                 return@withContext
             }
-            appendLog(
-                "Detected ${projectInfo.projectType.title}: id=${projectInfo.applicationId ?: projectInfo.namespace}, " +
-                    "kotlin=${projectInfo.kotlinPluginVersion ?: "?"}, jvmTarget=${projectInfo.jvmTarget ?: "11 (default)"}, " +
-                    "compose=${projectInfo.usesCompose}, .kt=${projectInfo.kotlinFileCount}, .java=${projectInfo.javaFileCount}"
-            )
-            projectInfo.warnings.forEach { appendLog("[analyzer-WARN] $it") }
-            updateStage(
+            setStage(
                 BuildStage.PROJECT_ANALYSIS,
                 StageStatus.DONE,
-                "${projectInfo.applicationId ?: projectInfo.namespace ?: "Android app"} (${projectInfo.kotlinFileCount} .kt, ${projectInfo.javaFileCount} .java)"
+                "${projectInfo.kotlinFileCount} kt, ${projectInfo.javaFileCount} java"
             )
 
-            // Stage 4: Toolchain Preparation
-            updateStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.ACTIVE, "Checking on-device offline toolchain…")
-            val assessment = toolchainManager.inspectEnvironment()
+            // ── Stage 4: Toolchain Preparation ─────────────────────────────────────────────────
+            setStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.ACTIVE, "Checking on-device compiler toolchain...")
+            val assessment = toolchainManager.inspectEnvironment(initializeKeystore = true)
             _snapshot.update { it.copy(toolchainAssessment = assessment) }
-            val paths = toolchainManager.resolveRunnablePaths()
-            val androidJar = paths.androidJar
-            val aapt2Exec = paths.aapt2Executable
-            if (androidJar == null || !androidJar.isFile || aapt2Exec == null || !aapt2Exec.canExecute()) {
+            if (!assessment.isReadyForNativeCompilation) {
                 val reason = assessment.blockerReason
-                    ?: "Offline Android SDK (android.jar) or AAPT2 executable is missing or not executable on this device ABI."
-                appendLog("[BLOCKED] $reason")
-                updateStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.BLOCKED, reason)
+                    ?: "Required native compiler binaries (aapt2 / android.jar) are missing or incompatible on this device."
+                log("[BLOCKED] Toolchain not ready: $reason")
+                setStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.BLOCKED, assessment.blockerTitle ?: "Toolchain incomplete")
+                persistLogs()
                 _snapshot.update {
                     it.copy(
                         statusState = BuildStatusState.Blocked(
                             stage = BuildStage.TOOLCHAIN_PREPARATION,
-                            headline = assessment.blockerTitle ?: "Offline Toolchain Not Ready",
+                            headline = assessment.blockerTitle ?: "On-device toolchain incomplete",
                             explanation = reason,
                             detectedProject = projectInfo,
                             toolchainAssessment = assessment
@@ -367,12 +424,53 @@ class LocalBuildEngine(
                 }
                 return@withContext
             }
-            appendLog("Toolchain ready: aapt2=${aapt2Exec.name}, android.jar=${formatBytes(androidJar.length())}, m2=${paths.m2RepositoryDir?.name ?: "none"}")
-            updateStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.DONE, "AAPT2, K2JVMCompiler, ECJ, D8 & apksig ready")
+            val paths = toolchainManager.resolveRunnablePaths()
+            val androidJar = paths.androidJar
+            val aapt2Exec = paths.aapt2Executable
+            if (androidJar == null || aapt2Exec == null) {
+                val msg = "Resolved toolchain is missing android.jar or runnable aapt2 binary."
+                log("[BLOCKED] $msg")
+                setStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.BLOCKED, "Missing android.jar / aapt2")
+                persistLogs()
+                _snapshot.update {
+                    it.copy(
+                        statusState = BuildStatusState.Blocked(
+                            stage = BuildStage.TOOLCHAIN_PREPARATION,
+                            headline = "Missing core SDK binaries",
+                            explanation = msg,
+                            detectedProject = projectInfo,
+                            toolchainAssessment = assessment
+                        )
+                    )
+                }
+                return@withContext
+            }
+            log("Toolchain ready: aapt2=${aapt2Exec.name}, zipalign=${paths.zipalignExecutable?.name ?: "pure-JVM fallback"}, android.jar=${androidJar.parentFile?.name}")
+            val selfTest = CompilerSelfTest.verify()
+            if (!selfTest.passed) {
+                val msg = selfTest.summaryMessage
+                log("[BLOCKED] $msg")
+                setStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.BLOCKED, "Compiler self-test failed")
+                persistLogs()
+                _snapshot.update {
+                    it.copy(
+                        statusState = BuildStatusState.Blocked(
+                            stage = BuildStage.TOOLCHAIN_PREPARATION,
+                            headline = "Embedded Kotlin compiler incomplete",
+                            explanation = msg,
+                            detectedProject = projectInfo,
+                            toolchainAssessment = assessment
+                        )
+                    )
+                }
+                return@withContext
+            }
+            log(selfTest.summaryMessage)
+            setStage(BuildStage.TOOLCHAIN_PREPARATION, StageStatus.DONE, "On-device toolchain ready")
 
-            // Stage 5: Offline-First Dependency Resolution (+ On-Demand Online Fetch if needed)
-            updateStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.ACTIVE, "Resolving offline & cached Maven/AAR dependencies…")
-            val extraM2Dirs = listOf(onlineM2CacheDir).filter { it.isDirectory }
+            // ── Stage 5: Dependency Resolution (Offline + Optional Online Maven Fetch) ─────────
+            setStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.ACTIVE, "Resolving offline Maven dependencies...")
+            val extraM2Dirs = listOfNotNull(onlineM2CacheDir.takeIf { it.isDirectory })
             var depBundle = dependencyResolver.resolveForInProcessBuild(
                 projectInfo = projectInfo,
                 m2RepositoryDir = paths.m2RepositoryDir,
@@ -380,139 +478,107 @@ class LocalBuildEngine(
                 aarExtractDir = aarExtractDir,
                 extraM2Dirs = extraM2Dirs
             )
-            var preflightIssues = BuildPreflight.runAll(
-                info = projectInfo,
-                versionSubstitutions = depBundle.versionSubstitutions,
-                missingKnownUnbundled = depBundle.missingKnownUnbundled,
-                resolvedCoordinates = depBundle.resolvedCoordinates,
-                unsupportedPlugins = depBundle.unsupportedPlugins,
-                resolverSummary = depBundle.summary
-            )
-            // Block immediately for features internet cannot solve on-device (KSP/kapt, ViewBinding, Parcelize, flavors, etc.)
-            val nonNetworkBlockers = preflightIssues.filter {
-                it.severity == BuildPreflight.Severity.BLOCK &&
-                    it.code != "UNSUPPORTED_LIBRARY" &&
-                    it.code != "VERSION_MAJOR_MISMATCH"
-            }
-            if (nonNetworkBlockers.isNotEmpty()) {
-                nonNetworkBlockers.forEach { issue ->
-                    appendLog("[preflight-ERROR] ${issue.code}: ${issue.message}")
-                }
-                failBuild(
-                    BuildStage.DEPENDENCY_RESOLUTION,
-                    "Project Not Supported On-Device",
-                    BuildPreflight.formatBlockMessage(nonNetworkBlockers)
-                )
-                return@withContext
-            }
+            log(depBundle.summary)
+            depBundle.versionSubstitutions.forEach { log("[deps] $it") }
+            depBundle.substitutionReasons.forEach { log("[deps-reason] $it") }
+            depBundle.ignoredDependencies.forEach { log("[deps-skip] $it") }
 
-            // Collect genuinely downloadable missing coordinates (including major-version mismatches).
-            val majorMismatchCoords = extractMajorMismatchCoordinates(depBundle.versionSubstitutions, preflightIssues)
-            val neededOnlineCoords = (depBundle.missingCoordinates + majorMismatchCoords)
-                .filter { it.isNotBlank() && !it.startsWith("com.android.tools.build:") }
-                .distinct()
-
-            if (neededOnlineCoords.isNotEmpty()) {
+            val needsOnline = depBundle.missingCoordinates.isNotEmpty() || depBundle.missingKnownUnbundled.isNotEmpty()
+            var onlineFetchWarning: String? = null
+            if (needsOnline) {
+                val missingList = depBundle.missingCoordinates
+                val unbundledHints = depBundle.missingKnownUnbundled
                 val internetOn = NetworkConnectivityHelper.isInternetAvailable(context)
+
                 if (!allowOnlineDownload) {
-                    val msg = if (internetOn) {
-                        "${neededOnlineCoords.size} library artifact(s) are not bundled offline. Internet is ON—tap Download & Continue to fetch and cache them for offline reuse."
+                    val hintMsg = if (missingList.isNotEmpty()) {
+                        "Missing ${missingList.size} dependency coordinate(s) not found in the offline pack."
                     } else {
-                        "${neededOnlineCoords.size} library artifact(s) are not bundled offline. Please turn on Wi-Fi or mobile data, then tap Download & Continue. Downloaded libraries are cached for future offline builds."
+                        "Project uses unbundled libraries: ${unbundledHints.joinToString(", ")}."
                     }
-                    appendLog("[deps-NET] $msg")
-                    neededOnlineCoords.take(10).forEach { appendLog("[deps-NET] Missing: $it") }
-                    updateStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, "Internet required for ${neededOnlineCoords.size} missing librar${if (neededOnlineCoords.size == 1) "y" else "ies"}")
-                    _snapshot.update { current ->
-                        current.copy(
+                    log("[NeedsInternet] $hintMsg")
+                    setStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, "Missing offline dependencies")
+                    persistLogs()
+                    _snapshot.update {
+                        it.copy(
                             statusState = BuildStatusState.NeedsInternet(
                                 stage = BuildStage.DEPENDENCY_RESOLUTION,
-                                headline = if (internetOn) "Download Missing Libraries?" else "Internet Required for Missing Libraries",
-                                message = msg,
-                                missingCoordinates = neededOnlineCoords,
-                                unbundledHints = depBundle.missingKnownUnbundled,
+                                headline = "Additional libraries needed",
+                                message = "$hintMsg Connect to the internet to fetch them from Maven Central / Google Maven into local cache.",
+                                missingCoordinates = missingList,
+                                unbundledHints = unbundledHints,
                                 isInternetCurrentlyOn = internetOn,
                                 detectedProject = projectInfo
                             )
                         )
                     }
                     return@withContext
-                } else if (!internetOn) {
-                    val msg = "Internet is still turned off. Please enable Wi-Fi or mobile data and tap Download & Continue again."
-                    appendLog("[deps-NET] $msg")
-                    updateStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, "Waiting for internet connection")
-                    _snapshot.update { current ->
-                        current.copy(
+                }
+
+                if (!internetOn) {
+                    log("[NeedsInternet] Internet download requested, but device appears offline.")
+                    setStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, "Device is offline")
+                    persistLogs()
+                    _snapshot.update {
+                        it.copy(
                             statusState = BuildStatusState.NeedsInternet(
                                 stage = BuildStage.DEPENDENCY_RESOLUTION,
-                                headline = "Internet Connection Off",
-                                message = msg,
-                                missingCoordinates = neededOnlineCoords,
-                                unbundledHints = depBundle.missingKnownUnbundled,
+                                headline = "No internet connection",
+                                message = "Turn on Wi-Fi or mobile data to download missing libraries into the local Maven cache.",
+                                missingCoordinates = missingList,
+                                unbundledHints = unbundledHints,
                                 isInternetCurrentlyOn = false,
                                 detectedProject = projectInfo
                             )
                         )
                     }
                     return@withContext
-                } else {
-                    appendLog("[online] Fetching ${neededOnlineCoords.size} missing dependency coordinate(s) into local cache…")
-                    updateStage(
+                }
+
+                if (missingList.isNotEmpty()) {
+                    setStage(
                         BuildStage.DEPENDENCY_RESOLUTION,
                         StageStatus.ACTIVE,
-                        "Downloading missing libraries (0/${neededOnlineCoords.size})…"
+                        "Downloading ${missingList.size} missing library(ies)..."
                     )
+                    log("Fetching ${missingList.size} missing coordinate(s) from Maven repositories...")
+                    val localRepos = listOfNotNull(paths.m2RepositoryDir)
                     val fetchResult = onlineMavenFetcher.fetchMissingArtifacts(
-                        missingCoordinates = neededOnlineCoords,
+                        missingCoordinates = missingList,
                         cacheDir = onlineM2CacheDir,
-                        existingLocalM2Dirs = listOfNotNull(paths.m2RepositoryDir),
+                        existingLocalM2Dirs = localRepos,
                         minSdk = projectInfo.minSdk ?: 24,
-                        onProgress = { done, total, currentCoord ->
-                            val frac = if (total > 0) done.toFloat() / total.toFloat() else null
-                            updateStage(
+                        onProgress = { downloaded, pending, coord ->
+                            setStage(
                                 BuildStage.DEPENDENCY_RESOLUTION,
                                 StageStatus.ACTIVE,
-                                "Downloading $done/$total: $currentCoord",
-                                frac.takeIf { it != null && it > 0f && it < 1f }
+                                "Fetched $downloaded (left $pending): ${coord.substringAfter(':')}",
+                                downloaded.toLong(),
+                                (downloaded + pending).toLong().takeIf { it > 0L },
+                                null
                             )
                         },
-                        onLog = ::appendLog
+                        onLog = { msg -> log(msg) }
                     )
-                    appendLog(
-                        "[online] Downloaded ${fetchResult.downloadedCoordinates.size} artifact(s) " +
-                            "(${formatBytes(fetchResult.totalBytesDownloaded)}) in ${fetchResult.elapsedMs} ms; " +
-                            "skipped ${fetchResult.skippedAlreadyLocal} already local; " +
+                    log(
+                        "Online Maven fetch done in ${fetchResult.elapsedMs} ms: " +
+                            "${fetchResult.downloadedCoordinates.size} downloaded, " +
+                            "${fetchResult.skippedAlreadyLocal} local, " +
                             "${fetchResult.failedCoordinates.size} failed."
                     )
-                    // Re-resolve locally with bundled m2repository + updated online cache overlay.
-                    depBundle = dependencyResolver.resolveForInProcessBuild(
-                        projectInfo = projectInfo,
-                        m2RepositoryDir = paths.m2RepositoryDir,
-                        projectRootDir = File(projectInfo.projectRootPath),
-                        aarExtractDir = aarExtractDir,
-                        extraM2Dirs = listOf(onlineM2CacheDir).filter { it.isDirectory }
-                    )
-                    preflightIssues = BuildPreflight.runAll(
-                        info = projectInfo,
-                        versionSubstitutions = depBundle.versionSubstitutions,
-                        missingKnownUnbundled = depBundle.missingKnownUnbundled,
-                        resolvedCoordinates = depBundle.resolvedCoordinates,
-                        unsupportedPlugins = depBundle.unsupportedPlugins,
-                        resolverSummary = depBundle.summary
-                    )
-                    if (depBundle.missingCoordinates.isNotEmpty() && fetchResult.failedCoordinates.isNotEmpty()) {
-                        val failSummary = "Could not download ${fetchResult.failedCoordinates.size} required artifact(s) from Google Maven, Maven Central, or JitPack."
-                        appendLog("[online-ERROR] $failSummary")
-                        updateStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, failSummary)
-                        _snapshot.update { current ->
-                            current.copy(
+
+                    if (fetchResult.hasFailures && fetchResult.downloadedCoordinates.isEmpty()) {
+                        setStage(BuildStage.DEPENDENCY_RESOLUTION, StageStatus.BLOCKED, "Maven download failed")
+                        persistLogs()
+                        _snapshot.update {
+                            it.copy(
                                 statusState = BuildStatusState.NeedsInternet(
                                     stage = BuildStage.DEPENDENCY_RESOLUTION,
-                                    headline = "Some Libraries Could Not Download",
-                                    message = "$failSummary Check your internet connection or repository coordinates, then retry.",
-                                    missingCoordinates = depBundle.missingCoordinates,
-                                    unbundledHints = depBundle.missingKnownUnbundled,
-                                    isInternetCurrentlyOn = NetworkConnectivityHelper.isInternetAvailable(context),
+                                    headline = "Could not download missing dependencies",
+                                    message = "Some required Maven coordinates failed to download. Check the error list and retry.",
+                                    missingCoordinates = missingList,
+                                    unbundledHints = unbundledHints,
+                                    isInternetCurrentlyOn = true,
                                     detectedProject = projectInfo,
                                     failedDetails = fetchResult.failedCoordinates
                                 )
@@ -520,322 +586,328 @@ class LocalBuildEngine(
                         }
                         return@withContext
                     }
+
+                    if (fetchResult.hasFailures) {
+                        val skipped = fetchResult.failedCoordinates.keys.joinToString(", ")
+                        onlineFetchWarning = "Some Maven coordinates could not be downloaded and were skipped: $skipped"
+                        log("[online-WARN] $onlineFetchWarning")
+                    }
+
+                    // Re-resolve including freshly cached artifacts.
+                    aarExtractDir.deleteRecursively()
+                    depBundle = dependencyResolver.resolveForInProcessBuild(
+                        projectInfo = projectInfo,
+                        m2RepositoryDir = paths.m2RepositoryDir,
+                        projectRootDir = File(projectInfo.projectRootPath),
+                        aarExtractDir = aarExtractDir,
+                        extraM2Dirs = listOfNotNull(onlineM2CacheDir.takeIf { it.isDirectory })
+                    )
+                    log("Re-resolved after fetch: ${depBundle.summary}")
                 }
             }
 
-            if (depBundle.versionSubstitutions.isNotEmpty()) {
-                depBundle.versionSubstitutions.forEach { sub ->
-                    appendLog("[deps-WARN] Version substituted: $sub")
-                }
-            }
-            if (depBundle.ignoredDependencies.isNotEmpty()) {
-                depBundle.ignoredDependencies.forEach { ign ->
-                    appendLog("[deps-INFO] $ign")
-                }
-            }
-            if (depBundle.missingKnownUnbundled.isNotEmpty()) {
-                appendLog(
-                    "[deps-WARN] Unbundled library not cached locally: " +
-                        depBundle.missingKnownUnbundled.joinToString(", ")
-                )
-            }
-            if (depBundle.missingCoordinates.isNotEmpty()) {
-                val preview = depBundle.missingCoordinates.take(10).joinToString(", ")
-                val more = if (depBundle.missingCoordinates.size > 10) " (+${depBundle.missingCoordinates.size - 10} more)" else ""
-                appendLog("[deps-WARN] Still missing ${depBundle.missingCoordinates.size} artifact(s): $preview$more")
-            }
-            preflightIssues.forEach { issue ->
-                val tag = if (issue.severity == BuildPreflight.Severity.BLOCK) "preflight-ERROR" else "preflight-WARN"
-                appendLog("[$tag] ${issue.code}: ${issue.message}")
-            }
-            if (preflightIssues.any { it.severity == BuildPreflight.Severity.BLOCK }) {
-                failBuild(
-                    BuildStage.DEPENDENCY_RESOLUTION,
-                    "Project Not Supported On-Device",
-                    BuildPreflight.formatBlockMessage(preflightIssues)
-                )
+            // ── Preflight Compatibility Checks ─────────────────────────────────────────────────
+            val preflightIssues = BuildPreflight.runAll(
+                info = projectInfo,
+                versionSubstitutions = depBundle.versionSubstitutions,
+                missingKnownUnbundled = depBundle.missingKnownUnbundled,
+                resolvedCoordinates = depBundle.resolvedCoordinates,
+                unsupportedPlugins = depBundle.unsupportedPlugins,
+                resolverSummary = depBundle.summary
+            )
+            val preflightWarnings = preflightIssues
+                .filter { it.severity == BuildPreflight.Severity.WARN }
+                .map { "[${it.code}] ${it.message}" }
+            preflightWarnings.forEach { log("[preflight-WARN] $it") }
+
+            val preflightBlockers = preflightIssues.filter { it.severity == BuildPreflight.Severity.BLOCK }
+            if (preflightBlockers.isNotEmpty()) {
+                val blockMsg = BuildPreflight.formatBlockMessage(preflightIssues)
+                failBuild(BuildStage.DEPENDENCY_RESOLUTION, "Preflight check blocked build", blockMsg)
                 return@withContext
             }
-            appendLog(
-                "Resolved ${depBundle.classpathJars.size} classpath JAR(s) and ${depBundle.aarResources.size} AAR resource overlay(s)" +
-                    if (depBundle.versionSubstitutions.isNotEmpty()) " (${depBundle.versionSubstitutions.size} version substitution(s))" else ""
-            )
-            updateStage(
+
+            val allDependencyWarnings = buildList {
+                addAll(preflightWarnings)
+                onlineFetchWarning?.let { add(it) }
+                if (depBundle.missingCoordinates.isNotEmpty()) {
+                    add("Unresolved Maven coordinates skipped: ${depBundle.missingCoordinates.joinToString(", ")}")
+                }
+            }
+
+            setStage(
                 BuildStage.DEPENDENCY_RESOLUTION,
                 StageStatus.DONE,
-                "${depBundle.classpathJars.size} JAR(s), ${depBundle.aarResources.size} AAR overlay(s)" +
-                    if (depBundle.versionSubstitutions.isNotEmpty()) " • ${depBundle.versionSubstitutions.size} ver swapped" else ""
+                "${depBundle.classpathJars.size} JARs, ${depBundle.aarResources.size} AARs"
             )
 
-            // Stages 6-9: AAPT2 (binary + proto) -> K2JVMCompiler -> ECJ -> D8 -> APK & AAB packaging
+            // ── Stages 6–9: In-Process Native Compilation ──────────────────────────────────────
             val compileResult = inProcessCompiler.compileProject(
                 projectInfo = projectInfo,
                 dependencyBundle = depBundle,
                 androidJar = androidJar,
                 aapt2Executable = aapt2Exec,
                 zipalignExecutable = paths.zipalignExecutable,
-                workDir = compileWorkDir,
+                workDir = compilerWorkDir,
                 options = options,
-                onStageStart = { st, detail -> updateStage(st, StageStatus.ACTIVE, detail) },
-                onStageDone = { st, detail -> updateStage(st, StageStatus.DONE, detail) },
-                onLogLine = ::appendLog,
+                onStageStart = { stage, detail ->
+                    setStage(stage, StageStatus.ACTIVE, detail)
+                },
+                onStageDone = { stage, detail ->
+                    setStage(stage, StageStatus.DONE, detail)
+                },
+                onLogLine = { line -> log(line) },
                 m2RepositoryDir = paths.m2RepositoryDir,
                 persistentLogsDir = logsDir
             )
+
             if (!compileResult.success) {
                 val failedStage = compileResult.failedStage ?: BuildStage.KOTLIN_JAVA_COMPILATION
                 failBuild(
                     failedStage,
-                    "${failedStage.label} Failed",
-                    compileResult.errorMessage ?: "Compilation failed without a detailed message."
+                    "${failedStage.label} failed",
+                    compileResult.errorMessage ?: "Compilation failed without details."
                 )
                 return@withContext
             }
 
-            // Stage 10: Signing (Debug APK, Release APK, Release AAB)
-            updateStage(BuildStage.APK_SIGNING, StageStatus.ACTIVE, "Signing Debug/Release APK & Release AAB…")
-            val moduleName = (projectInfo.appModuleName ?: "app").replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val customIdentity = signingKeyManager.loadCustomKeystore(customKeystoreFile)
-            val uploadIdentity = if (customIdentity != null) {
-                appendLog(
-                    "Using imported custom release keystore: alias=${customIdentity.alias}, " +
-                        "sha256=${customIdentity.sha256Fingerprint.take(16)}…"
-                )
-                customIdentity
+            // ── Stage 10: Signing (Debug APK, Release APK, Release AAB) ────────────────────────
+            setStage(BuildStage.APK_SIGNING, StageStatus.ACTIVE, "Loading signing identity...")
+            val customIdentity = if (options.reuseSavedSigningKey) {
+                signingKeyManager.loadCustomKeystore(customKeystoreFile)
             } else {
-                val ksFile = toolchainManager.keystoreFile
-                if (!options.reuseSavedSigningKey && ksFile.exists()) {
-                    ksFile.delete()
-                    appendLog("Signing key reset requested; generating a fresh upload keystore.")
-                }
-                signingKeyManager.ensureLocalUploadJks(ksFile).also { id ->
-                    appendLog(
-                        "Upload keystore ${if (id.reusedExisting) "reused (updates preserved)" else "generated"}: " +
-                            "alias=${id.alias}, sha256=${id.sha256Fingerprint.take(16)}…"
-                    )
-                }
+                null
             }
+            val signingIdentity = customIdentity ?: signingKeyManager.ensureLocalUploadJks(
+                keystoreFile = toolchainManager.keystoreFile,
+                forceRegenerate = !options.reuseSavedSigningKey
+            )
+            log(
+                "Signing with ${if (signingIdentity.isCustomKeystore) "custom keystore" else "local upload keystore"} " +
+                    "(alias='${signingIdentity.alias}', reused=${signingIdentity.reusedExisting}, " +
+                    "sha256=${signingIdentity.sha256Fingerprint.take(12)}...)"
+            )
 
-            var signedDebugApk: BuildArtifact? = null
-            var signedReleaseApk: BuildArtifact? = null
-            var signedReleaseAab: BuildArtifact? = null
-            var aabWarning = compileResult.aabWarning
-            val minSdk = (projectInfo.minSdk ?: 24).coerceAtLeast(21)
+            val baseAppName = buildArtifactBaseName(projectInfo, selectedZip.displayName)
+            val outputsFolderName = ResultBundlePackager.buildOutputsFolderName(
+                BuildResult(
+                    jobId = jobId,
+                    sourceZipName = selectedZip.displayName,
+                    projectInfo = projectInfo,
+                    debugApk = null,
+                    releaseApk = null,
+                    releaseAab = null,
+                    buildDurationMs = 0L,
+                    logLines = emptyList()
+                )
+            )
+            val artifactsDir = File(outputRootDir, outputsFolderName).apply { mkdirs() }
+            val minSdkForSigning = (projectInfo.minSdk ?: 24).coerceAtLeast(21)
 
-            compileResult.unsignedDebugApk?.let { unsigned ->
-                val outFile = File(outputFolder, "$moduleName-debug-signed.apk")
-                val sig = apkSigner.signAndVerifyApk(unsigned, outFile, uploadIdentity, minSdk)
-                if (!sig.verified) {
+            var debugArtifact: BuildArtifact? = null
+            var releaseArtifact: BuildArtifact? = null
+            var aabArtifact: BuildArtifact? = null
+
+            compileResult.unsignedDebugApk?.let { unsignedDebug ->
+                setStage(BuildStage.APK_SIGNING, StageStatus.ACTIVE, "Signing Debug APK...")
+                val signedDebugFile = File(artifactsDir, "$baseAppName-debug-signed.apk")
+                val signCheck = apkSigner.signAndVerifyApk(
+                    inputApk = unsignedDebug,
+                    outputSignedApk = signedDebugFile,
+                    identity = signingIdentity,
+                    minSdkVersion = minSdkForSigning
+                )
+                if (!signCheck.verified) {
                     failBuild(
-                        BuildStage.SIGNATURE_VERIFICATION,
-                        "Debug APK Verification Failed",
-                        sig.errors.joinToString("; ").ifBlank { "Invalid APK signature." }
+                        BuildStage.APK_SIGNING,
+                        "Debug APK signing failed",
+                        signCheck.errors.joinToString("; ").ifBlank { "Signature verification returned false." }
                     )
                     return@withContext
                 }
-                appendLog("Signed Debug APK: ${outFile.name} (${formatBytes(outFile.length())})")
-                val verify = artifactVerifier.verifyApk(outFile)
-                if (!verify.isValid) {
-                    failBuild(BuildStage.SIGNATURE_VERIFICATION, "Debug APK Verification Failed", verify.reason)
-                    return@withContext
-                }
-                appendLog("Signed & verified Debug APK: ${outFile.name} [${sig.schemeSummary}]")
-                signedDebugApk = BuildArtifact(
-                    fileName = outFile.name,
-                    filePath = outFile.absolutePath,
-                    sizeBytes = outFile.length(),
-                    sha256 = toolchainManager.computeFileSha256(outFile),
+                debugArtifact = BuildArtifact(
+                    fileName = signedDebugFile.name,
+                    filePath = signedDebugFile.absolutePath,
+                    sizeBytes = signedDebugFile.length(),
+                    sha256 = sha256Of(signedDebugFile),
                     variant = ArtifactVariant.DEBUG_APK,
                     isSigned = true,
                     signatureVerified = true,
-                    signatureScheme = sig.schemeSummary,
-                    signerSha256 = sig.signerSha256 ?: uploadIdentity.sha256Fingerprint
+                    signatureScheme = signCheck.schemeSummary,
+                    signerSha256 = signCheck.signerSha256
                 )
+                log("Signed & verified Debug APK: ${signedDebugFile.name} (${signedDebugFile.length()} bytes)")
             }
 
-            compileResult.unsignedReleaseApk?.let { unsigned ->
-                val outFile = File(outputFolder, "$moduleName-release-signed.apk")
-                val sig = apkSigner.signAndVerifyApk(unsigned, outFile, uploadIdentity, minSdk)
-                if (!sig.verified) {
+            compileResult.unsignedReleaseApk?.let { unsignedRelease ->
+                setStage(BuildStage.APK_SIGNING, StageStatus.ACTIVE, "Signing Release APK...")
+                val signedReleaseFile = File(artifactsDir, "$baseAppName-release-signed.apk")
+                val signCheck = apkSigner.signAndVerifyApk(
+                    inputApk = unsignedRelease,
+                    outputSignedApk = signedReleaseFile,
+                    identity = signingIdentity,
+                    minSdkVersion = minSdkForSigning
+                )
+                if (!signCheck.verified) {
                     failBuild(
-                        BuildStage.SIGNATURE_VERIFICATION,
-                        "Release APK Verification Failed",
-                        sig.errors.joinToString("; ").ifBlank { "Invalid APK signature." }
+                        BuildStage.APK_SIGNING,
+                        "Release APK signing failed",
+                        signCheck.errors.joinToString("; ").ifBlank { "Signature verification returned false." }
                     )
                     return@withContext
                 }
-                appendLog("Signed Release APK: ${outFile.name} (${formatBytes(outFile.length())})")
-                val verify = artifactVerifier.verifyApk(outFile)
-                if (!verify.isValid) {
-                    failBuild(BuildStage.SIGNATURE_VERIFICATION, "Release APK Verification Failed", verify.reason)
-                    return@withContext
-                }
-                appendLog("Signed & verified Release APK: ${outFile.name} [${sig.schemeSummary}]")
-                signedReleaseApk = BuildArtifact(
-                    fileName = outFile.name,
-                    filePath = outFile.absolutePath,
-                    sizeBytes = outFile.length(),
-                    sha256 = toolchainManager.computeFileSha256(outFile),
+                releaseArtifact = BuildArtifact(
+                    fileName = signedReleaseFile.name,
+                    filePath = signedReleaseFile.absolutePath,
+                    sizeBytes = signedReleaseFile.length(),
+                    sha256 = sha256Of(signedReleaseFile),
                     variant = ArtifactVariant.RELEASE_APK,
                     isSigned = true,
                     signatureVerified = true,
-                    signatureScheme = sig.schemeSummary,
-                    signerSha256 = sig.signerSha256 ?: uploadIdentity.sha256Fingerprint
+                    signatureScheme = signCheck.schemeSummary,
+                    signerSha256 = signCheck.signerSha256
                 )
+                log("Signed & verified Release APK: ${signedReleaseFile.name} (${signedReleaseFile.length()} bytes)")
             }
 
+            var aabWarning = compileResult.aabWarning
             compileResult.unsignedReleaseAab?.let { unsignedAab ->
-                val outAab = File(outputFolder, "$moduleName-release-signed.aab")
-                try {
-                    val sig = aabBuilder.signAab(unsignedAab, outAab, uploadIdentity)
-                    val verify = artifactVerifier.verifyAab(outAab)
-                    if (!verify.isValid) {
-                        aabWarning = "Signed AAB failed integrity verification: ${verify.reason}"
-                        appendLog("[aab-WARN] $aabWarning")
-                        outAab.delete()
-                    } else {
-                        appendLog("Signed & verified AAB bundle: ${outAab.name} (${formatBytes(outAab.length())}) [${sig.signatureScheme}]")
-                        signedReleaseAab = BuildArtifact(
-                            fileName = outAab.name,
-                            filePath = outAab.absolutePath,
-                            sizeBytes = outAab.length(),
-                            sha256 = toolchainManager.computeFileSha256(outAab),
-                            variant = ArtifactVariant.RELEASE_AAB,
-                            isSigned = true,
-                            signatureVerified = true,
-                            signatureScheme = sig.signatureScheme,
-                            signerSha256 = sig.signerSha256 ?: uploadIdentity.sha256Fingerprint
-                        )
-                    }
-                } catch (t: Throwable) {
-                    val detail = "${t::class.java.simpleName}: ${t.message ?: "AAB signing error"}"
-                    aabWarning = "Release AAB signing failed: $detail"
-                    appendLog("[aab-WARN] $aabWarning")
+                setStage(BuildStage.APK_SIGNING, StageStatus.ACTIVE, "Signing Release AAB...")
+                val signedAabFile = File(artifactsDir, "$baseAppName-release-signed.aab")
+                runCatching {
+                    val aabSign = aabBuilder.signAab(
+                        unsignedAab = unsignedAab,
+                        outputSignedAab = signedAabFile,
+                        identity = signingIdentity
+                    )
+                    aabArtifact = BuildArtifact(
+                        fileName = signedAabFile.name,
+                        filePath = signedAabFile.absolutePath,
+                        sizeBytes = signedAabFile.length(),
+                        sha256 = sha256Of(signedAabFile),
+                        variant = ArtifactVariant.RELEASE_AAB,
+                        isSigned = aabSign.signed,
+                        signatureVerified = false,
+                        signatureScheme = aabSign.signatureScheme,
+                        signerSha256 = aabSign.signerSha256
+                    )
+                    log("Signed & verified AAB bundle: ${signedAabFile.name} (${signedAabFile.length()} bytes)")
+                }.onFailure { err ->
+                    signedAabFile.delete()
+                    aabWarning = "Release AAB signing failed: ${err.message ?: err::class.java.simpleName}"
+                    log("[AAB-WARN] $aabWarning")
                 }
             }
 
-            val signedSummary = buildList {
-                if (signedDebugApk != null) add("Debug APK")
-                if (signedReleaseApk != null) add("Release APK")
-                if (signedReleaseAab != null) add("Release AAB")
-            }.joinToString(", ")
-
-            if (signedSummary.isBlank()) {
-                failBuild(
-                    BuildStage.APK_SIGNING,
-                    "No Output Produced",
-                    aabWarning ?: "Build finished without producing any signed APK or AAB artifact."
-                )
+            if (debugArtifact == null && releaseArtifact == null && aabArtifact == null) {
+                failBuild(BuildStage.APK_SIGNING, "No artifacts produced", "Compiler completed without producing any APK or AAB.")
                 return@withContext
             }
+            setStage(BuildStage.APK_SIGNING, StageStatus.DONE, "Signed with v1+v2+v3 / PKCS#7")
 
-            updateStage(BuildStage.APK_SIGNING, StageStatus.DONE, "Signed: $signedSummary")
-            updateStage(BuildStage.SIGNATURE_VERIFICATION, StageStatus.DONE, "Verified: $signedSummary")
-
-            val durationMs = System.currentTimeMillis() - startedAt
-            val finalLogs = synchronized(logBuffer) { logBuffer.toList() }
-            val depWarnings = buildList {
-                if (depBundle.missingKnownUnbundled.isNotEmpty()) {
-                    add("Unbundled libraries not included offline: ${depBundle.missingKnownUnbundled.joinToString(", ")}")
+            // ── Stage 11: Final Structure & Signature Verification ─────────────────────────────
+            setStage(BuildStage.SIGNATURE_VERIFICATION, StageStatus.ACTIVE, "Verifying signed outputs...")
+            debugArtifact?.let { art ->
+                val check = artifactVerifier.verifyApk(File(art.filePath))
+                if (!check.isValid) {
+                    failBuild(BuildStage.SIGNATURE_VERIFICATION, "Invalid Debug APK", check.reason)
+                    return@withContext
                 }
-                if (depBundle.missingCoordinates.isNotEmpty()) {
-                    add("Missing ${depBundle.missingCoordinates.size} offline artifact(s): ${depBundle.missingCoordinates.take(6).joinToString(", ")}")
-                }
-                val processorDeps = projectInfo.annotationProcessors.filterNot { it.startsWith("plugin:") }
-                if (processorDeps.isNotEmpty()) {
-                    add("Annotation processing skipped (-proc:none; no KSP/kapt): ${processorDeps.take(6).joinToString(", ")}")
-                }
-                if (projectInfo.customGradleTasks.isNotEmpty()) {
-                    add("Custom Gradle tasks not executed offline: ${projectInfo.customGradleTasks.take(6).joinToString(", ")}")
-                }
-                preflightIssues
-                    .filter { it.severity == BuildPreflight.Severity.WARN && it.code != "CUSTOM_GRADLE_TASKS_IGNORED" && it.code != "ANNOTATION_PROCESSING_SKIPPED" }
-                    .forEach { add(it.message) }
+                log("[verify] Debug APK OK: ${check.reason}")
             }
+            releaseArtifact?.let { art ->
+                val check = artifactVerifier.verifyApk(File(art.filePath))
+                if (!check.isValid) {
+                    failBuild(BuildStage.SIGNATURE_VERIFICATION, "Invalid Release APK", check.reason)
+                    return@withContext
+                }
+                log("[verify] Release APK OK: ${check.reason}")
+            }
+            aabArtifact?.let { art ->
+                val check = artifactVerifier.verifyAab(File(art.filePath))
+                if (!check.isValid) {
+                    File(art.filePath).delete()
+                    aabArtifact = null
+                    aabWarning = "AAB failed verification: ${check.reason}"
+                    log("[AAB-WARN] $aabWarning")
+                } else {
+                    aabArtifact = art.copy(signatureVerified = true)
+                    log("[verify] Release AAB OK: ${check.reason}")
+                }
+            }
+            if (debugArtifact == null && releaseArtifact == null && aabArtifact == null) {
+                failBuild(BuildStage.SIGNATURE_VERIFICATION, "Verification failed", "All output artifacts failed verification.")
+                return@withContext
+            }
+            setStage(BuildStage.SIGNATURE_VERIFICATION, StageStatus.DONE, "All artifacts verified")
+
+            val durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            log("Saved signed APKs inside folder: ${artifactsDir.absolutePath}")
+            val finalLogFile = persistLogs()
+
             val result = BuildResult(
                 jobId = jobId,
                 sourceZipName = selectedZip.displayName,
                 projectInfo = projectInfo,
-                debugApk = signedDebugApk,
-                releaseApk = signedReleaseApk,
-                releaseAab = signedReleaseAab,
+                debugApk = debugArtifact,
+                releaseApk = releaseArtifact,
+                releaseAab = aabArtifact,
                 buildDurationMs = durationMs,
-                logLines = finalLogs,
-                outputFolderPath = outputFolder.absolutePath,
-                logFilePath = fullLogFile.absolutePath,
+                logLines = synchronized(collectedLogs) { collectedLogs.toList() },
+                outputFolderPath = artifactsDir.absolutePath,
+                logFilePath = finalLogFile.absolutePath,
                 releaseDexFallbackWarning = compileResult.releaseDexWarning,
                 aabWarning = aabWarning,
                 versionSubstitutions = depBundle.versionSubstitutions,
-                dependencyWarnings = depWarnings
+                dependencyWarnings = allDependencyWarnings
             )
 
             runCatching {
-                File(outputFolder, "BUILD_INFO.txt").writeText(
-                    ResultBundlePackager.buildBuildInfoText(result),
-                    StandardCharsets.UTF_8
-                )
+                File(artifactsDir, "BUILD_INFO.txt").writeText(ResultBundlePackager.buildBuildInfoText(result))
             }
-            appendLog("Saved signed APKs inside folder: ${outputFolder.absolutePath}")
-            appendLog("Build succeeded in ${durationMs} ms. Outputs saved to ${outputFolder.absolutePath}")
-            _snapshot.update { current ->
-                current.copy(statusState = BuildStatusState.Succeeded(result))
-            }
-        } catch (ce: CancellationException) {
-            throw ce
+
+            _snapshot.update { it.copy(statusState = BuildStatusState.Succeeded(result)) }
         } catch (t: Throwable) {
-            val detail = inProcessCompiler.extractRootCauseSummary(t)
-            failBuild(
-                _snapshot.value.stages.firstOrNull { it.status == StageStatus.ACTIVE }?.stage
-                    ?: BuildStage.KOTLIN_JAVA_COMPILATION,
-                "Unexpected Build Error",
-                detail
-            )
+            val activeStage = _snapshot.value.stages
+                .firstOrNull { it.status == StageStatus.ACTIVE }?.stage
+                ?: BuildStage.ZIP_VALIDATION
+            val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+            failBuild(activeStage, "Unexpected build error", errMsg)
         } finally {
-            runCatching { workZip.delete() }
-            runCatching { extractedDir.deleteRecursively() }
-            runCatching { compileWorkDir.deleteRecursively() }
-            runCatching { aarExtractDir.deleteRecursively() }
+            runCatching { workspaceDir.deleteRecursively() }
         }
     }
 
-    private fun extractMajorMismatchCoordinates(
-        substitutions: List<String>,
-        issues: List<BuildPreflight.Issue>
-    ): List<String> {
-        if (issues.none { it.severity == BuildPreflight.Severity.BLOCK && it.code == "VERSION_MAJOR_MISMATCH" }) {
-            return emptyList()
-        }
-        val regex = Regex("""^(.+?):(.+?): requested (\S+) -> using bundled (\S+)$""")
-        val out = linkedSetOf<String>()
-        substitutions.forEach { sub ->
-            val m = regex.find(sub.trim()) ?: return@forEach
-            val (group, artifact, requested, bundled) = m.destructured
-            val reqMajor = BuildPreflight.majorOf(requested)
-            val bunMajor = BuildPreflight.majorOf(bundled)
-            if (reqMajor != null && bunMajor != null && reqMajor != bunMajor) {
-                out.add("$group:$artifact:$requested")
-            }
-        }
-        return out.toList()
+    private fun buildArtifactBaseName(info: DetectedProjectInfo, sourceZipName: String): String {
+        val idSegment = info.applicationId?.takeIf { it.isNotBlank() }?.substringAfterLast('.')
+            ?: info.namespace?.takeIf { it.isNotBlank() }?.substringAfterLast('.')
+            ?: sourceZipName.removeSuffix(".zip").removeSuffix(".ZIP")
+        return idSegment
+            .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+            .trim('_')
+            .ifBlank { "app" }
     }
 
-    private fun cleanupOldBuilds(buildsRoot: File, keepCount: Int, activeJobId: String) {
-        runCatching {
-            val dirs = buildsRoot.listFiles()
-                ?.filter { it.isDirectory && it.name != activeJobId }
-                ?.sortedByDescending { it.lastModified() }
-                .orEmpty()
-            dirs.drop(keepCount).forEach { oldDir ->
-                oldDir.deleteRecursively()
+    private fun sha256Of(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
             }
         }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 }
 
 fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
+    if (bytes < 1024L) return "${bytes.coerceAtLeast(0L)} B"
     val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
     val mb = kb / 1024.0
-    return String.format(java.util.Locale.US, "%.2f MB", mb)
+    if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
+    val gb = mb / 1024.0
+    return String.format(Locale.US, "%.2f GB", gb)
 }

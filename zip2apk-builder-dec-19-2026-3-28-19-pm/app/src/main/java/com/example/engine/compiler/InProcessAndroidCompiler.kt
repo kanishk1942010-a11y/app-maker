@@ -72,6 +72,8 @@ class InProcessAndroidCompiler {
         const val BUNDLED_KOTLIN_VERSION = "2.4.21"
         const val BUNDLED_COMPOSE_PLUGIN_VERSION = "2.4.21"
         const val DEFAULT_JVM_TARGET = "11"
+        const val DEFAULT_COMPILER_TIMEOUT_MS = 5L * 60_000L
+        private const val COMPILER_HEARTBEAT_INTERVAL_MS = 15_000L
         private const val LOW_HEAP_THRESHOLD_BYTES = 256L * 1024L * 1024L
         private const val EXTRA_FIELD_ZIPALIGN_ID = 0xD935
         private val compilerProcessMutex = Mutex()
@@ -246,6 +248,9 @@ class InProcessAndroidCompiler {
             val subRes = File(subDir, "src/main/res")
             if (subRes.isDirectory && subRes.listFiles()?.isNotEmpty() == true) {
                 currentCoroutineContext().ensureActive()
+                detectModulePackageName(subDir)?.let { subPkg ->
+                    extraPackages.add(subPkg)
+                }
                 val subFlatZip = File(resFlatDir, "submod_${idx}_res.zip")
                 val (ok, log) = runExec(
                     aapt2Executable,
@@ -423,6 +428,46 @@ class InProcessAndroidCompiler {
         }
         onStageDone(BuildStage.RESOURCE_COMPILATION, "Compiled resources.arsc, R.java${if (protoReady) " & proto AAB resources" else ""} via AAPT2")
 
+        // Generate ViewBinding Java classes on-device when enabled (zero API keys / zero KSP/kapt).
+        if (projectInfo.usesViewBinding) {
+            val implInterface = ViewBindingGenerator.hasViewBindingInterfaceOnClasspath(dependencyBundle.classpathJars)
+            var totalGeneratedBindings = 0
+            var totalIgnoredBindings = 0
+            val vbWarnings = mutableListOf<String>()
+            if (appResDir != null) {
+                val res = ViewBindingGenerator.generate(
+                    resDir = appResDir,
+                    namespace = effectiveNamespace,
+                    outJavaDir = genJavaDir,
+                    implementViewBindingInterface = implInterface
+                )
+                totalGeneratedBindings += res.generatedFiles.size
+                totalIgnoredBindings += res.skippedIgnoredCount
+                vbWarnings.addAll(res.warnings)
+            }
+            extraModuleDirs.forEach { subDir ->
+                val subRes = File(subDir, "src/main/res")
+                if (subRes.isDirectory) {
+                    val subPkg = detectModulePackageName(subDir) ?: effectiveNamespace
+                    val res = ViewBindingGenerator.generate(
+                        resDir = subRes,
+                        namespace = subPkg,
+                        outJavaDir = genJavaDir,
+                        implementViewBindingInterface = implInterface
+                    )
+                    totalGeneratedBindings += res.generatedFiles.size
+                    totalIgnoredBindings += res.skippedIgnoredCount
+                    vbWarnings.addAll(res.warnings)
+                }
+            }
+            vbWarnings.forEach { onLogLine("[viewbinding-WARN] $it") }
+            onLogLine(
+                "ViewBinding: generated $totalGeneratedBindings *Binding.java class(es) on-device" +
+                    (if (totalIgnoredBindings > 0) " (skipped $totalIgnoredBindings ignored)" else "") +
+                    (if (implInterface) " [implements ViewBinding]" else " [standalone]")
+            )
+        }
+
         // Generate non-inlined BuildConfig.java (shared compile placeholder; Debug & Release variants get
         // separate compiled BuildConfig.class files before D8 so BuildConfig.DEBUG & BUILD_TYPE stay accurate).
         val wantDebugApk = options.buildDebugApk || (!options.buildReleaseApk && !options.buildReleaseAab)
@@ -479,10 +524,28 @@ class InProcessAndroidCompiler {
 
         val allJavaFiles = (generatedJavaFiles + userJavaFiles).distinctBy { it.canonicalPath }
         val compileClasspath = (listOf(androidJar) + dependencyBundle.classpathJars).distinctBy { it.canonicalPath }
+        val compileJob = currentCoroutineContext()[kotlinx.coroutines.Job]
+        val isBuildCancelled: () -> Boolean = { compileJob?.isActive == false }
+
+        // Check Java 9+ syntax/API compatibility BEFORE Stage 7a so kotlinc doesn't fail with cryptic
+        // parser errors when a Kotlin+Java project contains Java 9+ syntax (var, record, switch ->, etc.).
+        if (userJavaFiles.isNotEmpty()) {
+            val java9Findings = detectJava9PlusSyntax(userJavaFiles)
+            if (java9Findings.isNotEmpty()) {
+                val msg = formatJava9PlusError(java9Findings)
+                onLogLine("[ecj-ERROR] $msg")
+                return failure(BuildStage.KOTLIN_JAVA_COMPILATION, msg, savedLogFiles)
+            }
+            val java9ApiFindings = detectJava9PlusApis(userJavaFiles, minSdk)
+            if (java9ApiFindings.isNotEmpty()) {
+                onLogLine("[java-api-WARN] ${formatJava9PlusApiWarning(java9ApiFindings, minSdk)}")
+            }
+        }
 
         // 7a. Kotlin Compiler (K2JVMCompiler on adaptive large-stack thread with scoped system properties)
         if (kotlinFiles.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
+            onStageStart(BuildStage.KOTLIN_JAVA_COMPILATION, "Compiling ${kotlinFiles.size} Kotlin source(s) via K2JVMCompiler…")
             onLogLine("Running K2JVMCompiler on ${kotlinFiles.size} Kotlin source(s)…")
             val compilerTmp = File(compileRoot, "tmp").apply { mkdirs() }
             val kotlinHomeDir = File(compileRoot, "kotlin_home").apply {
@@ -519,36 +582,40 @@ class InProcessAndroidCompiler {
             }
 
             val kotlincOut = ByteArrayOutputStream()
-            val composeMatch = if (projectInfo.usesCompose) {
+            // On Android ART, URLClassLoader cannot execute raw JVM .class bytecode from m2repository JARs.
+            // Prefer the service-descriptor JAR pointing at the DEX'd Compose compiler plugin classes bundled
+            // inside this app APK; only fall back to an external JAR if those classes are unavailable.
+            val bundledComposeJar = if (projectInfo.usesCompose) {
+                createBundledComposeServiceJar(compilerTmp)
+            } else {
+                null
+            }
+            val composeMatch = if (projectInfo.usesCompose && bundledComposeJar == null) {
                 findComposeCompilerPlugin(m2RepositoryDir, projectInfo.kotlinPluginVersion)
             } else {
                 null
             }
-            val composePlugin = if (projectInfo.usesCompose) {
-                composeMatch?.jar ?: createBundledComposeServiceJar(compilerTmp)
-            } else {
-                null
-            }
+            val composePlugin = bundledComposeJar ?: composeMatch?.jar
             if (projectInfo.usesCompose) {
                 if (composePlugin != null) {
                     val activeComposePluginVer = composeMatch?.version ?: BUNDLED_COMPOSE_PLUGIN_VERSION
-                    if (composeMatch != null) {
-                        onLogLine("Compose compiler plugin: ${composeMatch.jar.name} (version ${composeMatch.version})")
-                        if (composeMatch.isFallbackMismatch) {
-                            onLogLine(
-                                "[compose-WARN] Project specifies Kotlin ${projectInfo.kotlinPluginVersion}, " +
-                                    "but offline repo does not contain a matching Compose compiler plugin; " +
-                                    "falling back to bundled version ${composeMatch.version}."
-                            )
-                        }
-                    } else {
-                        onLogLine("Compose compiler plugin: ${composePlugin.name} (bundled service jar)")
+                    if (bundledComposeJar != null) {
+                        onLogLine("Compose compiler plugin: ${bundledComposeJar.name} (DEX'd bundled plugin $BUNDLED_COMPOSE_PLUGIN_VERSION)")
                         if (!projectInfo.kotlinPluginVersion.isNullOrBlank() &&
                             projectInfo.kotlinPluginVersion != BUNDLED_COMPOSE_PLUGIN_VERSION
                         ) {
                             onLogLine(
                                 "[compose-WARN] Project specifies Kotlin ${projectInfo.kotlinPluginVersion}; " +
-                                    "using bundled Compose plugin ($BUNDLED_COMPOSE_PLUGIN_VERSION)."
+                                    "using bundled Compose compiler plugin ($BUNDLED_COMPOSE_PLUGIN_VERSION)."
+                            )
+                        }
+                    } else if (composeMatch != null) {
+                        onLogLine("Compose compiler plugin: ${composeMatch.jar.name} (external JAR fallback, version ${composeMatch.version})")
+                        if (composeMatch.isFallbackMismatch) {
+                            onLogLine(
+                                "[compose-WARN] Project specifies Kotlin ${projectInfo.kotlinPluginVersion}, " +
+                                    "but offline repo does not contain a matching Compose compiler plugin; " +
+                                    "falling back to version ${composeMatch.version}."
                             )
                         }
                     }
@@ -592,6 +659,8 @@ class InProcessAndroidCompiler {
                 withTemporarySystemProperties(scopedKotlinProps) {
                     runOnLargeStackThread(
                         threadName = "zip2apk-kotlinc",
+                        timeoutMs = DEFAULT_COMPILER_TIMEOUT_MS,
+                        isCancelled = isBuildCancelled,
                         onLogLine = onLogLine
                     ) {
                         kotlincOut.reset()
@@ -608,6 +677,8 @@ class InProcessAndroidCompiler {
                         ec
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 val partialLog = kotlincOut.toString("UTF-8").trim()
                 val fullTrace = formatThrowableDetail(t)
@@ -654,20 +725,11 @@ class InProcessAndroidCompiler {
             }
         }
 
-        // 7b. Java Compiler (Eclipse ECJ on 256 MB stack thread with -bootclasspath android.jar for ART)
+        // 7b. Java Compiler (Eclipse ECJ on large-stack thread with -bootclasspath android.jar for ART)
         if (allJavaFiles.isNotEmpty()) {
             currentCoroutineContext().ensureActive()
+            onStageStart(BuildStage.KOTLIN_JAVA_COMPILATION, "Compiling ${allJavaFiles.size} Java source(s) via Eclipse ECJ…")
             onLogLine("Running Eclipse ECJ on ${allJavaFiles.size} Java source(s) (incl. R.java & BuildConfig.java)…")
-            val java9Findings = detectJava9PlusSyntax(userJavaFiles)
-            if (java9Findings.isNotEmpty()) {
-                val msg = formatJava9PlusError(java9Findings)
-                onLogLine("[ecj-ERROR] $msg")
-                return failure(BuildStage.KOTLIN_JAVA_COMPILATION, msg, savedLogFiles)
-            }
-            val java9ApiFindings = detectJava9PlusApis(userJavaFiles, minSdk)
-            if (java9ApiFindings.isNotEmpty()) {
-                onLogLine("[java-api-WARN] ${formatJava9PlusApiWarning(java9ApiFindings, minSdk)}")
-            }
             val ecjOut = StringWriter()
             val ecjErr = StringWriter()
             val lambdaStubsDir = if (userJavaFiles.isNotEmpty()) {
@@ -696,6 +758,8 @@ class InProcessAndroidCompiler {
             val ecjOk = try {
                 runOnLargeStackThread(
                     threadName = "zip2apk-ecj",
+                    timeoutMs = DEFAULT_COMPILER_TIMEOUT_MS,
+                    isCancelled = isBuildCancelled,
                     onLogLine = onLogLine
                 ) {
                     ecjOut.buffer.setLength(0)
@@ -709,6 +773,8 @@ class InProcessAndroidCompiler {
                         )
                     }
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 val partialErr = buildString {
                     val outText = ecjOut.toString().trim()
@@ -780,6 +846,9 @@ class InProcessAndroidCompiler {
             compiledClassFiles
         }
 
+        if (generatedBuildConfigFile != null && (wantDebugApk || wantReleaseVariant)) {
+            onStageStart(BuildStage.KOTLIN_JAVA_COMPILATION, "Compiling variant BuildConfig classes…")
+        }
         val debugBuildConfigClasses = if (generatedBuildConfigFile != null && wantDebugApk) {
             compileVariantBuildConfig(
                 compileRoot = compileRoot,
@@ -950,117 +1019,12 @@ class InProcessAndroidCompiler {
         }
         onLogLine("Generated ${debugDexFiles.size} Debug DEX file(s): ${debugDexFiles.joinToString { it.name }}")
 
-        // Stage 9: APK Packaging & 4-byte alignment
-        onStageStart(BuildStage.APK_PACKAGING, "Packaging unsigned APK & aligning ZIP entries…")
-        currentCoroutineContext().ensureActive()
-
-        val appAssetsDirs = buildList {
-            listOf(File(moduleDir, "src/main/assets"), File(projectRoot, "src/main/assets"))
-                .firstOrNull { it.isDirectory }
-                ?.let { add(it) }
-            extraModuleDirs.forEach { subDir ->
-                File(subDir, "src/main/assets").takeIf { it.isDirectory }?.let { add(it) }
-            }
-            addAll(dependencyBundle.aarAssetDirs)
-        }.distinctBy { it.canonicalPath }
-        val jniLibDirs = buildList {
-            listOf(File(moduleDir, "src/main/jniLibs"), File(projectRoot, "src/main/jniLibs"))
-                .firstOrNull { it.isDirectory }
-                ?.let { add(it) }
-            extraModuleDirs.forEach { subDir ->
-                File(subDir, "src/main/jniLibs").takeIf { it.isDirectory }?.let { add(it) }
-            }
-            addAll(dependencyBundle.aarJniDirs)
-        }.distinctBy { it.canonicalPath }
-        val javaResourceDirs = buildList {
-            listOf(File(moduleDir, "src/main/resources"), File(projectRoot, "src/main/resources"))
-                .firstOrNull { it.isDirectory }
-                ?.let { add(it) }
-            extraModuleDirs.forEach { subDir ->
-                File(subDir, "src/main/resources").takeIf { it.isDirectory }?.let { add(it) }
-            }
-        }.distinctBy { it.canonicalPath }
-        val mergedServicesMap = collectMergedServiceProviders(dependencyBundle.classpathJars, javaResourceDirs)
-        if (mergedServicesMap.isNotEmpty()) {
-            onLogLine("Collected ${mergedServicesMap.size} merged META-INF/services provider file(s) for ServiceLoader/coroutines.")
-        }
-
-        // If a variant defines applicationIdSuffix, link a dedicated manifest+resources APK for that variant
-        // so ${applicationId} authorities/permissions and package name match BuildConfig.APPLICATION_ID.
-        val debugResourcesApk = if (wantDebugApk && debugAppId != effectiveAppId) {
-            linkVariantResourcesApk(
-                compileRoot = compileRoot,
-                variantName = "debug",
-                variantAppId = debugAppId,
-                namespace = effectiveNamespace,
-                sourceManifest = manifestFile,
-                libraryManifestFiles = libraryManifestFiles,
-                androidJar = androidJar,
-                aapt2Executable = aapt2Executable,
-                minSdk = minSdk,
-                targetSdk = targetSdk,
-                versionCode = projectInfo.versionCode ?: 1,
-                versionName = debugVersionName,
-                extraPackages = extraPackages,
-                compiledResArchives = compiledResArchives,
-                onLogLine = onLogLine
-            ) ?: resourcesApk
-        } else resourcesApk
-
-        val releaseResourcesApk = if (wantReleaseApk && releaseAppId != effectiveAppId) {
-            linkVariantResourcesApk(
-                compileRoot = compileRoot,
-                variantName = "release",
-                variantAppId = releaseAppId,
-                namespace = effectiveNamespace,
-                sourceManifest = manifestFile,
-                libraryManifestFiles = libraryManifestFiles,
-                androidJar = androidJar,
-                aapt2Executable = aapt2Executable,
-                minSdk = minSdk,
-                targetSdk = targetSdk,
-                versionCode = projectInfo.versionCode ?: 1,
-                versionName = releaseVersionName,
-                extraPackages = extraPackages,
-                compiledResArchives = compiledResArchives,
-                onLogLine = onLogLine
-            ) ?: resourcesApk
-        } else resourcesApk
-
-        val moduleName = projectInfo.appModuleName ?: "app"
-        var unsignedDebugApk: File? = null
-        var unsignedReleaseApk: File? = null
+        val debugDexTotalBytes = debugDexFiles.sumOf { it.length() }
         var usedDebugDexFallbackForRelease = false
         var releaseDexWarning: String? = null
-
-        if (options.abiFilters.isNotEmpty()) {
-            onLogLine("ABI filter active: packaging only [${options.abiFilters.sorted().joinToString()}] native libraries.")
-        } else {
-            onLogLine("ABI mode: universal (all available native ABIs included).")
-        }
-
-        if (wantDebugApk) {
-            val rawApk = File(compileRoot, "$moduleName-debug-unaligned.apk")
-            val alignedApk = File(compileRoot, "$moduleName-debug-unsigned.apk")
-            assembleApkArchive(
-                resourcesApk = debugResourcesApk,
-                dexFiles = debugDexFiles,
-                assetsDirs = appAssetsDirs,
-                jniLibDirs = jniLibDirs,
-                destApk = rawApk,
-                abiFilters = options.abiFilters,
-                javaResourceDirs = javaResourceDirs,
-                mergedServices = mergedServicesMap
-            )
-            val alignMethod = alignApk(rawApk, alignedApk, zipalignExecutable, onLogLine)
-            onLogLine("Packaged & 16KB-aligned Debug APK ($alignMethod): ${alignedApk.name} (${alignedApk.length() / 1024} KB)")
-            unsignedDebugApk = alignedApk
-        }
-
-        val debugDexTotalBytes = debugDexFiles.sumOf { it.length() }
-        var unsignedReleaseAab: File? = null
         var releaseUsedR8Shrink = false
         var releaseDexTotalBytes = 0L
+        var releaseDexFiles: List<File> = emptyList()
 
         if (wantReleaseVariant) {
             val dexReleaseDir = File(compileRoot, "dex_release").apply { mkdirs() }
@@ -1224,7 +1188,7 @@ class InProcessAndroidCompiler {
                 }
             }
 
-            val releaseDexFiles = releaseDexOutcome.getOrElse { err ->
+            releaseDexFiles = releaseDexOutcome.getOrElse { err ->
                 val errSummary = releaseD8Errors.firstOrNull() ?: extractRootCauseSummary(err)
                 val fullTrace = buildString {
                     appendLine("=== Release D8 Failure Details ===")
@@ -1268,7 +1232,127 @@ class InProcessAndroidCompiler {
                 val engineLabel = if (releaseUsedR8Shrink) "R8 shrunk Release DEX" else "D8 Release DEX"
                 onLogLine("Generated ${releaseDexFiles.size} $engineLabel file(s): ${relKb} KB$savedPct [${releaseDexFiles.joinToString { it.name }}]")
             }
+        }
 
+        val dexStageDetail = when {
+            usedDebugDexFallbackForRelease ->
+                "Debug DEX (${debugDexFiles.size} file(s)); Release D8 failed — opt-in Debug DEX fallback (see log)"
+            wantReleaseVariant && releaseUsedR8Shrink ->
+                "Debug DEX (${debugDexTotalBytes / 1024} KB) + R8 shrunk Release DEX (${releaseDexTotalBytes / 1024} KB)"
+            wantReleaseVariant ->
+                "Debug DEX (${debugDexTotalBytes / 1024} KB) + D8 Release DEX (${releaseDexTotalBytes / 1024} KB)"
+            else ->
+                "Generated ${debugDexFiles.size} classes*.dex file(s)"
+        }
+        onStageDone(BuildStage.DEX_GENERATION, dexStageDetail)
+
+        // Stage 9: APK & AAB Packaging & 16KB page alignment (runs strictly after Stage 8 DEX finishes)
+        onStageStart(BuildStage.APK_PACKAGING, "Packaging unsigned APK/AAB & aligning ZIP entries…")
+        currentCoroutineContext().ensureActive()
+
+        val appAssetsDirs = buildList {
+            listOf(File(moduleDir, "src/main/assets"), File(projectRoot, "src/main/assets"))
+                .firstOrNull { it.isDirectory }
+                ?.let { add(it) }
+            extraModuleDirs.forEach { subDir ->
+                File(subDir, "src/main/assets").takeIf { it.isDirectory }?.let { add(it) }
+            }
+            addAll(dependencyBundle.aarAssetDirs)
+        }.distinctBy { it.canonicalPath }
+        val jniLibDirs = buildList {
+            listOf(File(moduleDir, "src/main/jniLibs"), File(projectRoot, "src/main/jniLibs"))
+                .firstOrNull { it.isDirectory }
+                ?.let { add(it) }
+            extraModuleDirs.forEach { subDir ->
+                File(subDir, "src/main/jniLibs").takeIf { it.isDirectory }?.let { add(it) }
+            }
+            addAll(dependencyBundle.aarJniDirs)
+        }.distinctBy { it.canonicalPath }
+        val javaResourceDirs = buildList {
+            listOf(File(moduleDir, "src/main/resources"), File(projectRoot, "src/main/resources"))
+                .firstOrNull { it.isDirectory }
+                ?.let { add(it) }
+            extraModuleDirs.forEach { subDir ->
+                File(subDir, "src/main/resources").takeIf { it.isDirectory }?.let { add(it) }
+            }
+        }.distinctBy { it.canonicalPath }
+        val mergedServicesMap = collectMergedServiceProviders(dependencyBundle.classpathJars, javaResourceDirs)
+        if (mergedServicesMap.isNotEmpty()) {
+            onLogLine("Collected ${mergedServicesMap.size} merged META-INF/services provider file(s) for ServiceLoader/coroutines.")
+        }
+
+        // If a variant defines applicationIdSuffix, link a dedicated manifest+resources APK for that variant
+        // so ${applicationId} authorities/permissions and package name match BuildConfig.APPLICATION_ID.
+        val debugResourcesApk = if (wantDebugApk && debugAppId != effectiveAppId) {
+            linkVariantResourcesApk(
+                compileRoot = compileRoot,
+                variantName = "debug",
+                variantAppId = debugAppId,
+                namespace = effectiveNamespace,
+                sourceManifest = manifestFile,
+                libraryManifestFiles = libraryManifestFiles,
+                androidJar = androidJar,
+                aapt2Executable = aapt2Executable,
+                minSdk = minSdk,
+                targetSdk = targetSdk,
+                versionCode = projectInfo.versionCode ?: 1,
+                versionName = debugVersionName,
+                extraPackages = extraPackages,
+                compiledResArchives = compiledResArchives,
+                onLogLine = onLogLine
+            ) ?: resourcesApk
+        } else resourcesApk
+
+        val releaseResourcesApk = if (wantReleaseApk && releaseAppId != effectiveAppId) {
+            linkVariantResourcesApk(
+                compileRoot = compileRoot,
+                variantName = "release",
+                variantAppId = releaseAppId,
+                namespace = effectiveNamespace,
+                sourceManifest = manifestFile,
+                libraryManifestFiles = libraryManifestFiles,
+                androidJar = androidJar,
+                aapt2Executable = aapt2Executable,
+                minSdk = minSdk,
+                targetSdk = targetSdk,
+                versionCode = projectInfo.versionCode ?: 1,
+                versionName = releaseVersionName,
+                extraPackages = extraPackages,
+                compiledResArchives = compiledResArchives,
+                onLogLine = onLogLine
+            ) ?: resourcesApk
+        } else resourcesApk
+
+        val moduleName = projectInfo.appModuleName ?: "app"
+        var unsignedDebugApk: File? = null
+        var unsignedReleaseApk: File? = null
+        var unsignedReleaseAab: File? = null
+
+        if (options.abiFilters.isNotEmpty()) {
+            onLogLine("ABI filter active: packaging only [${options.abiFilters.sorted().joinToString()}] native libraries.")
+        } else {
+            onLogLine("ABI mode: universal (all available native ABIs included).")
+        }
+
+        if (wantDebugApk) {
+            val rawApk = File(compileRoot, "$moduleName-debug-unaligned.apk")
+            val alignedApk = File(compileRoot, "$moduleName-debug-unsigned.apk")
+            assembleApkArchive(
+                resourcesApk = debugResourcesApk,
+                dexFiles = debugDexFiles,
+                assetsDirs = appAssetsDirs,
+                jniLibDirs = jniLibDirs,
+                destApk = rawApk,
+                abiFilters = options.abiFilters,
+                javaResourceDirs = javaResourceDirs,
+                mergedServices = mergedServicesMap
+            )
+            val alignMethod = alignApk(rawApk, alignedApk, zipalignExecutable, onLogLine)
+            onLogLine("Packaged & 16KB-aligned Debug APK ($alignMethod): ${alignedApk.name} (${alignedApk.length() / 1024} KB)")
+            unsignedDebugApk = alignedApk
+        }
+
+        if (wantReleaseVariant) {
             if (wantReleaseApk) {
                 val rawRel = File(compileRoot, "$moduleName-release-unaligned.apk")
                 val alignedRel = File(compileRoot, "$moduleName-release-unsigned.apk")
@@ -1319,17 +1403,6 @@ class InProcessAndroidCompiler {
             }
         }
 
-        val dexStageDetail = when {
-            usedDebugDexFallbackForRelease ->
-                "Debug DEX (${debugDexFiles.size} file(s)); Release D8 failed — opt-in Debug DEX fallback (see log)"
-            wantReleaseVariant && releaseUsedR8Shrink ->
-                "Debug DEX (${debugDexTotalBytes / 1024} KB) + R8 shrunk Release DEX (${releaseDexTotalBytes / 1024} KB)"
-            wantReleaseVariant ->
-                "Debug DEX (${debugDexTotalBytes / 1024} KB) + D8 Release DEX (${releaseDexTotalBytes / 1024} KB)"
-            else ->
-                "Generated ${debugDexFiles.size} classes*.dex file(s)"
-        }
-        onStageDone(BuildStage.DEX_GENERATION, dexStageDetail)
         val pkgSummary = buildList {
             if (unsignedDebugApk != null) add("Debug APK")
             if (unsignedReleaseApk != null) add("Release APK")
@@ -1427,6 +1500,8 @@ class InProcessAndroidCompiler {
     internal fun <T> runOnLargeStackThread(
         threadName: String,
         preferredStackBytes: Long? = null,
+        timeoutMs: Long = DEFAULT_COMPILER_TIMEOUT_MS,
+        isCancelled: () -> Boolean = { false },
         onLogLine: (String) -> Unit = {},
         block: () -> T
     ): T {
@@ -1467,7 +1542,9 @@ class InProcessAndroidCompiler {
                 },
                 threadName,
                 stackBytes
-            )
+            ).apply {
+                isDaemon = true
+            }
             try {
                 worker.start()
             } catch (oom: OutOfMemoryError) {
@@ -1478,7 +1555,30 @@ class InProcessAndroidCompiler {
             }
             val allocatedMb = stackBytes / (1024L * 1024L)
             onLogLine("Compiler thread '$threadName' started with ${allocatedMb} MB stack")
-            worker.join()
+            val startedAtMs = System.currentTimeMillis()
+            var lastHeartbeatMs = startedAtMs
+            while (worker.isAlive) {
+                if (isCancelled()) {
+                    worker.interrupt()
+                    runCatching { worker.join(500L) }
+                    throw kotlinx.coroutines.CancellationException("Compiler thread '$threadName' cancelled.")
+                }
+                val now = System.currentTimeMillis()
+                val elapsedMs = now - startedAtMs
+                if (timeoutMs > 0L && elapsedMs >= timeoutMs) {
+                    worker.interrupt()
+                    runCatching { worker.join(1_500L) }
+                    val sec = elapsedMs / 1000L
+                    throw java.util.concurrent.TimeoutException(
+                        "Compiler thread '$threadName' timed out after ${sec}s on a ${allocatedMb} MB stack."
+                    )
+                }
+                if (now - lastHeartbeatMs >= COMPILER_HEARTBEAT_INTERVAL_MS) {
+                    lastHeartbeatMs = now
+                    onLogLine("Still running '$threadName' (${elapsedMs / 1000L}s elapsed, ${allocatedMb} MB stack)…")
+                }
+                worker.join(500L)
+            }
             val err = failure
             if (err != null && isStackOverflow(err)) {
                 lastStackOverflow = err
@@ -1622,6 +1722,23 @@ class InProcessAndroidCompiler {
             ?: nonBlank.first()
     }
 
+    internal fun detectModulePackageName(moduleDir: File): String? {
+        for (gradleName in listOf("build.gradle.kts", "build.gradle")) {
+            val gradleFile = File(moduleDir, gradleName)
+            if (!gradleFile.isFile) continue
+            val text = runCatching { gradleFile.readText(StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+            val nsMatch = Regex("""\bnamespace\s*=?\s*["']([A-Za-z0-9_.]+)["']""").find(text)
+            if (nsMatch != null) return nsMatch.groupValues[1]
+        }
+        val manifestFile = File(moduleDir, "src/main/AndroidManifest.xml")
+        if (manifestFile.isFile) {
+            val xml = runCatching { manifestFile.readText(StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+            val pkgMatch = Regex("""<manifest\b[^>]*\bpackage\s*=\s*["']([A-Za-z0-9_.]+)["']""").find(xml)
+            if (pkgMatch != null) return pkgMatch.groupValues[1]
+        }
+        return null
+    }
+
     internal fun prepareStagedManifest(
         sourceManifest: File,
         destManifest: File,
@@ -1638,7 +1755,7 @@ class InProcessAndroidCompiler {
         if (!hasManifestPkg) {
             xml = xml.replaceFirst("<manifest", "<manifest package=\"$namespace\"")
         }
-        if (libraryManifestFiles.isEmpty()) {
+        if (libraryManifestFiles.isEmpty() && !xml.contains("tools:")) {
             destManifest.writeText(xml, StandardCharsets.UTF_8)
             return 0
         }
@@ -1903,7 +2020,7 @@ class InProcessAndroidCompiler {
                 }
             }
 
-            if (mergedCount == 0) {
+            if (mergedCount == 0 && !xml.contains("tools:")) {
                 destManifest.writeText(xml, StandardCharsets.UTF_8)
                 0
             } else {
@@ -2196,21 +2313,27 @@ class InProcessAndroidCompiler {
         val outWriter = StringWriter()
         val errWriter = StringWriter()
         val ok = runCatching {
-            withCompilerClassLoader {
-                Main.compile(
-                    arrayOf(
-                        "-1.8",
-                        "-nowarn",
-                        "-proc:none",
-                        "-encoding", "UTF-8",
-                        "-bootclasspath", androidJar.absolutePath,
-                        "-d", stubOutDir.absolutePath,
-                        stubSrc.absolutePath
-                    ),
-                    PrintWriter(outWriter),
-                    PrintWriter(errWriter),
-                    null
-                )
+            runOnLargeStackThread(
+                threadName = "zip2apk-lambda-stubs",
+                timeoutMs = DEFAULT_COMPILER_TIMEOUT_MS,
+                onLogLine = onLogLine
+            ) {
+                withCompilerClassLoader {
+                    Main.compile(
+                        arrayOf(
+                            "-1.8",
+                            "-nowarn",
+                            "-proc:none",
+                            "-encoding", "UTF-8",
+                            "-bootclasspath", androidJar.absolutePath,
+                            "-d", stubOutDir.absolutePath,
+                            stubSrc.absolutePath
+                        ),
+                        PrintWriter(outWriter),
+                        PrintWriter(errWriter),
+                        null
+                    )
+                }
             }
         }.getOrElse { false }
         return if (ok && stubClass.isFile) {
@@ -2338,9 +2461,10 @@ class InProcessAndroidCompiler {
      * Generates a lightweight service-descriptor JAR that delegates directly to the
      * Compose compiler plugin classes already bundled into this app's DEX classpath.
      */
-    private fun createBundledComposeServiceJar(tmpDir: File): File? {
+    internal fun createBundledComposeServiceJar(tmpDir: File): File? {
         return runCatching {
             Class.forName("androidx.compose.compiler.plugins.kotlin.ComposePluginRegistrar")
+            Class.forName("androidx.compose.compiler.plugins.kotlin.ComposeCommandLineProcessor")
             val serviceJar = File(tmpDir, "bundled-compose-compiler-plugin.jar")
             val services = mapOf(
                 "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor" to

@@ -462,10 +462,19 @@ class OnlineMavenFetcher(
         var skippedLocal = 0
         var totalBytes = 0L
 
+        val familyLocked = mutableMapOf<String, String>()
         val queue = ArrayDeque<String>()
         missingCoordinates.forEach { raw ->
             val cleaned = cleanCoordinate(raw)
-            if (cleaned.isNotBlank()) queue.add(cleaned)
+            if (cleaned.isNotBlank()) {
+                queue.add(cleaned)
+                val p = cleaned.split(":")
+                val spec = OfflineDependencyResolver.parseVersionSpec(p.getOrNull(2))
+                val fk = if (p.size >= 2) OfflineDependencyResolver.familyKeyOf(p[0], p[1]) else null
+                if (spec != null && fk != null && isSafeCoordinateSegment(spec.version)) {
+                    familyLocked.putIfAbsent(fk, spec.version)
+                }
+            }
         }
 
         while (queue.isNotEmpty() && downloaded.size < maxArtifactsPerBuild) {
@@ -476,9 +485,15 @@ class OnlineMavenFetcher(
             if (parts.size < 2) continue
             val group = parts[0]
             val artifact = parts[1]
-            val requestedVersion = parts.getOrNull(2)?.takeIf {
-                it.isNotBlank() && it != "+" && !it.startsWith("[") && !it.startsWith("(")
-            } ?: bomManaged["$group:$artifact"]
+            val rawSpec = OfflineDependencyResolver.parseVersionSpec(parts.getOrNull(2))
+            val familyKey = OfflineDependencyResolver.familyKeyOf(group, artifact)
+            val lockedVersion = familyKey?.let { familyLocked[it] }
+            val isStrictPin = rawSpec?.isStrict == true || lockedVersion != null
+            val requestedVersion = when {
+                lockedVersion != null -> lockedVersion
+                rawSpec != null && rawSpec.version != "+" && !rawSpec.version.startsWith("[") && !rawSpec.version.startsWith("(") -> rawSpec.version
+                else -> bomManaged["$group:$artifact"]
+            }
 
             if (!isSafeCoordinateSegment(group) || !isSafeCoordinateSegment(artifact)) {
                 failed[cleaned] = "Invalid Maven coordinate characters."
@@ -497,7 +512,7 @@ class OnlineMavenFetcher(
             if (!visitedGa.add(ga)) continue
 
             // Skip downloading artifacts that are already complete locally (bundled repo or cache).
-            if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, requestedVersion)) {
+            if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, requestedVersion, isStrict = isStrictPin)) {
                 skippedLocal++
                 continue
             }
@@ -511,8 +526,12 @@ class OnlineMavenFetcher(
                 continue
             }
 
+            if (familyKey != null) {
+                familyLocked.putIfAbsent(familyKey, resolvedVersion)
+            }
+
             val fullCoord = "$ga:$resolvedVersion"
-            if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, resolvedVersion)) {
+            if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, resolvedVersion, isStrict = isStrictPin)) {
                 skippedLocal++
                 continue
             }
@@ -558,13 +577,16 @@ class OnlineMavenFetcher(
                 val depGa = "${depParts[0]}:${depParts[1]}"
                 if (depGa in visitedGa) return@forEach
                 if (isRedundantMultidex(depParts[0], depParts[1], minSdk)) return@forEach
-                val finalDep = if (depParts.size == 2 && depGa in bomManaged) {
-                    "$depGa:${bomManaged[depGa]}"
-                } else {
-                    dep
+                val depSpec = OfflineDependencyResolver.parseVersionSpec(depParts.getOrNull(2))
+                val depFamily = OfflineDependencyResolver.familyKeyOf(depParts[0], depParts[1])
+                val depLocked = depFamily?.let { familyLocked[it] }
+                val depVer = depLocked ?: depSpec?.version ?: bomManaged[depGa]
+                val depStrict = depSpec?.isStrict == true || depLocked != null
+                val finalDep = when {
+                    depVer != null -> "$depGa:$depVer"
+                    else -> dep
                 }
-                val depVer = finalDep.split(":").getOrNull(2)
-                if (!isSatisfiedLocally(localRepos, cacheDir, depParts[0], depParts[1], depVer)) {
+                if (!isSatisfiedLocally(localRepos, cacheDir, depParts[0], depParts[1], depVer, isStrict = depStrict)) {
                     queue.add(finalDep)
                 }
             }
@@ -691,9 +713,12 @@ class OnlineMavenFetcher(
         cacheDir: File,
         group: String,
         artifact: String,
-        requestedVersion: String?
+        requestedVersion: String?,
+        isStrict: Boolean = false
     ): Boolean {
         val allDirs = bundledDirs + cacheDir
+        val allowBundledMajorReuse = !isStrict &&
+            (group.startsWith("androidx.") || (group == "org.jetbrains.kotlin" && artifact.startsWith("kotlin-stdlib")))
         for (root in allDirs) {
             val artifactDir = File(root, "${group.replace('.', '/')}/$artifact")
             if (!artifactDir.isDirectory) continue
@@ -704,8 +729,8 @@ class OnlineMavenFetcher(
             // If no specific version requested, any complete local version satisfies it.
             if (requestedVersion == null) {
                 if (artifactDir.listFiles()?.any { isArtifactDirComplete(it) } == true) return true
-            } else {
-                // Avoid re-downloading already bundled AndroidX/Kotlin deps when major version matches.
+            } else if (allowBundledMajorReuse) {
+                // Avoid re-downloading already bundled AndroidX/Kotlin stdlib deps when major version matches.
                 val reqMajor = requestedVersion.substringBefore('.').toIntOrNull()
                 if (root != cacheDir && reqMajor != null) {
                     val hasCompatible = artifactDir.listFiles()?.any { verDir ->

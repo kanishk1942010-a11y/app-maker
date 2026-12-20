@@ -379,7 +379,10 @@ class BuilderCompletenessUnitTest {
 
         val preflight = BuildPreflight.checkUnsupportedFeatures(info)
         val codes = preflight.map { it.code }.toSet()
-        assertTrue("VIEW_BINDING_UNSUPPORTED" in codes)
+        assertTrue("VIEW_BINDING_ON_DEVICE" in codes)
+        assertFalse("VIEW_BINDING_UNSUPPORTED" in codes)
+        val vbIssue = preflight.first { it.code == "VIEW_BINDING_ON_DEVICE" }
+        assertEquals(BuildPreflight.Severity.WARN, vbIssue.severity)
         assertTrue("DATA_BINDING_UNSUPPORTED" in codes)
         assertTrue("PARCELIZE_UNSUPPORTED" in codes)
         assertTrue("KOTLIN_SERIALIZATION_UNSUPPORTED" in codes)

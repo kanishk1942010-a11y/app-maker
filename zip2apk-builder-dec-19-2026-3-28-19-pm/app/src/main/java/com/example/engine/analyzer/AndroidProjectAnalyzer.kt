@@ -250,7 +250,7 @@ class AndroidProjectAnalyzer {
                 )
             }
             if (usesViewBinding) {
-                add("ViewBinding enabled (viewBinding = true): offline builder does not generate *Binding classes.")
+                add("ViewBinding enabled (viewBinding = true): generating *Binding classes on-device.")
             }
             if (usesDataBinding) {
                 add("DataBinding enabled (dataBinding = true): offline builder does not generate DataBinding classes.")
