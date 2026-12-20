@@ -135,6 +135,7 @@ fun Zip2ApkApp(
                 },
                 onClearZipClick = viewModel::clearSelectedZip,
                 onStartApkClick = { viewModel.startApkBuild(allowOnlineDownload = false) },
+                onCancelBuildClick = viewModel::cancelBuild,
                 onOpenResultClick = {
                     navController.navigate(Routes.ROUTE_RESULT) {
                         launchSingleTop = true
@@ -225,6 +226,16 @@ fun Zip2ApkApp(
                 isImporting = uiState.isImportingToolchain,
                 onlineCacheStats = uiState.onlineCacheStats,
                 onClearOnlineCacheClick = viewModel::clearOnlineCache,
+                smokeTestReport = uiState.smokeTestReport,
+                isRunningSmokeTest = uiState.isRunningSmokeTest,
+                onRunSmokeTestClick = viewModel::runToolchainSmokeTest,
+                onShareSmokeReportClick = {
+                    viewModel.buildShareSmokeReportIntent()?.let { intent ->
+                        runCatching {
+                            context.startActivity(Intent.createChooser(intent, "Share smoke test report"))
+                        }
+                    }
+                },
                 onBackClick = { navController.popBackStack() },
                 onImportToolchainClick = {
                     toolchainPickerLauncher.launch(

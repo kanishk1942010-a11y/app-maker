@@ -50,6 +50,79 @@ class OnlineMavenFetcher(
 
         private val SAFE_SEGMENT_REGEX = Regex("""^[A-Za-z0-9._-]+$""")
         private val PRE_RELEASE_REGEX = Regex("""(?i)(alpha|beta|rc|m\d+|snapshot|preview|dev|eap)""")
+        private val VERSION_EXPR_REGEX = Regex("""\$\{([^}]+)}""")
+
+        fun parseVersionCatalogVersions(tomlFile: File?): Map<String, String> {
+            if (tomlFile == null || !tomlFile.isFile) return emptyMap()
+            val out = linkedMapOf<String, String>()
+            var inVersions = false
+            tomlFile.readLines().forEach { rawLine ->
+                val line = rawLine.substringBefore('#').trim()
+                if (line.isEmpty()) return@forEach
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    inVersions = line.equals("[versions]", ignoreCase = true)
+                    return@forEach
+                }
+                if (!inVersions) return@forEach
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEach
+                val key = line.substring(0, eq).trim()
+                val value = line.substring(eq + 1).trim().trim('"', '\'')
+                if (key.isNotEmpty() && value.isNotEmpty() && !value.startsWith("{")) {
+                    out[key] = value
+                    out[key.replace('-', '.')] = value
+                    out[key.replace('_', '.')] = value
+                }
+            }
+            return out
+        }
+
+        fun parseGradleProperties(propsFile: File?): Map<String, String> {
+            if (propsFile == null || !propsFile.isFile) return emptyMap()
+            val out = linkedMapOf<String, String>()
+            propsFile.readLines().forEach { rawLine ->
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) return@forEach
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEach
+                val key = line.substring(0, eq).trim()
+                val value = line.substring(eq + 1).trim()
+                if (key.isNotEmpty()) out[key] = value
+            }
+            return out
+        }
+
+        fun resolveVersionExpressions(
+            rawCoord: String,
+            versionCatalogVersions: Map<String, String>,
+            gradleProperties: Map<String, String>
+        ): String? {
+            if (!rawCoord.contains("\${")) {
+                return if (rawCoord.contains("}")) null else rawCoord
+            }
+            var unresolved = false
+            val replaced = VERSION_EXPR_REGEX.replace(rawCoord) { match ->
+                val expr = match.groupValues[1].trim()
+                val resolved = when {
+                    expr.startsWith("libs.versions.") -> {
+                        val key = expr.removePrefix("libs.versions.")
+                            .removeSuffix(".get()")
+                            .trim()
+                        versionCatalogVersions[key]
+                            ?: versionCatalogVersions[key.replace('.', '-')]
+                            ?: versionCatalogVersions[key.replace('.', '_')]
+                    }
+                    else -> gradleProperties[expr] ?: versionCatalogVersions[expr]
+                }
+                if (resolved.isNullOrBlank()) {
+                    unresolved = true
+                    match.value
+                } else {
+                    resolved
+                }
+            }
+            return if (unresolved || replaced.contains("\${") || replaced.contains("}")) null else replaced
+        }
 
         fun computeCacheStats(cacheDir: File): CacheStats {
             if (!cacheDir.isDirectory) return CacheStats(0, 0L)
@@ -445,6 +518,8 @@ class OnlineMavenFetcher(
         cacheDir: File,
         existingLocalM2Dirs: List<File> = emptyList(),
         minSdk: Int = 24,
+        versionCatalogVersions: Map<String, String> = emptyMap(),
+        gradleProperties: Map<String, String> = emptyMap(),
         isCancelled: () -> Boolean = { false },
         onProgress: (downloaded: Int, pending: Int, currentCoord: String) -> Unit = { _, _, _ -> },
         onLog: (String) -> Unit = {}
@@ -465,7 +540,20 @@ class OnlineMavenFetcher(
         val familyLocked = mutableMapOf<String, String>()
         val queue = ArrayDeque<String>()
         missingCoordinates.forEach { raw ->
-            val cleaned = cleanCoordinate(raw)
+            val resolvedRaw = if (raw.contains("\${") || raw.contains("}")) {
+                val attempt = resolveVersionExpressions(raw, versionCatalogVersions, gradleProperties)
+                if (attempt == null || attempt.contains("\${") || attempt.contains("}")) {
+                    val msg = "unresolved version expression, skipped: $raw"
+                    onLog("[online-WARN] $msg")
+                    failed[raw] = msg
+                    return@forEach
+                }
+                onLog("[online-INFO] Resolved version expression: $raw -> $attempt")
+                attempt
+            } else {
+                raw
+            }
+            val cleaned = cleanCoordinate(resolvedRaw)
             if (cleaned.isNotBlank()) {
                 queue.add(cleaned)
                 val p = cleaned.split(":")
@@ -485,6 +573,12 @@ class OnlineMavenFetcher(
             if (parts.size < 2) continue
             val group = parts[0]
             val artifact = parts[1]
+            if (cleaned.contains("\${") || cleaned.contains("}")) {
+                val msg = "unresolved version expression, skipped: $cleaned"
+                onLog("[online-WARN] $msg")
+                failed[cleaned] = msg
+                continue
+            }
             val rawSpec = OfflineDependencyResolver.parseVersionSpec(parts.getOrNull(2))
             val familyKey = OfflineDependencyResolver.familyKeyOf(group, artifact)
             val lockedVersion = familyKey?.let { familyLocked[it] }

@@ -110,7 +110,9 @@ data class DetectedProjectInfo(
     val usesKotlinSerialization: Boolean = false,
     val usesSafeArgs: Boolean = false,
     val usesCoreLibraryDesugaring: Boolean = false,
-    val usesMultidex: Boolean = false
+    val usesMultidex: Boolean = false,
+    val isBuilderOwnSource: Boolean = false,
+    val unbundledLibraryStatuses: Map<String, String> = emptyMap()
 )
 
 enum class ComponentStatus {

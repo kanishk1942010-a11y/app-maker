@@ -39,7 +39,9 @@ data class Zip2ApkUiState(
     val snackbarMessage: String? = null,
     val customKeystoreSummary: com.example.engine.signing.LocalSigningKeyManager.CustomKeystoreSummary? = null,
     val onlineCacheStats: com.example.engine.gradle.OnlineMavenFetcher.CacheStats =
-        com.example.engine.gradle.OnlineMavenFetcher.CacheStats(0, 0L)
+        com.example.engine.gradle.OnlineMavenFetcher.CacheStats(0, 0L),
+    val smokeTestReport: com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport? = null,
+    val isRunningSmokeTest: Boolean = false
 )
 
 class Zip2ApkViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,6 +58,8 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     private val _customKeystoreSummary = MutableStateFlow(buildEngine.getCustomKeystoreSummary())
     private val _onlineCacheStats = MutableStateFlow(buildEngine.getOnlineCacheStats())
+    private val _smokeTestReport = MutableStateFlow<com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport?>(null)
+    private val _isRunningSmokeTest = MutableStateFlow(false)
 
     private data class Flags(
         val selectedZip: SelectedZipInfo?,
@@ -88,12 +92,17 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private val smokeFlow = combine(_smokeTestReport, _isRunningSmokeTest) { report, running ->
+        report to running
+    }
+
     val uiState: StateFlow<Zip2ApkUiState> = combine(
         flagsFlow,
         buildEngine.snapshot,
         apkInstaller.installStatus,
-        _onlineCacheStats
-    ) { flags, pipeline, install, cacheStats ->
+        _onlineCacheStats,
+        smokeFlow
+    ) { flags, pipeline, install, cacheStats, smoke ->
         Zip2ApkUiState(
             selectedZip = flags.selectedZip,
             buildOptions = flags.buildOptions,
@@ -104,7 +113,9 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             pendingNavigateToResult = flags.pendingNavigateToResult,
             snackbarMessage = flags.snackbarMessage,
             customKeystoreSummary = flags.customKeystoreSummary,
-            onlineCacheStats = cacheStats
+            onlineCacheStats = cacheStats,
+            smokeTestReport = smoke.first,
+            isRunningSmokeTest = smoke.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -152,11 +163,13 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private var activeBuildJob: kotlinx.coroutines.Job? = null
+
     fun startApkBuild(allowOnlineDownload: Boolean = false) {
         val target = _selectedZip.value ?: return
         if (_isBuilding.value) return
         apkInstaller.resetStatus()
-        viewModelScope.launch {
+        activeBuildJob = viewModelScope.launch {
             _isBuilding.value = true
             try {
                 buildEngine.runBuild(target, _buildOptions.value, allowOnlineDownload = allowOnlineDownload)
@@ -166,8 +179,15 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
                 }
             } finally {
                 _isBuilding.value = false
+                activeBuildJob = null
             }
         }
+    }
+
+    fun cancelBuild() {
+        val job = activeBuildJob ?: return
+        job.cancel()
+        _snackbarMessage.value = "Cancelling build…"
     }
 
     fun retryBuildWithInternet() {
@@ -349,6 +369,50 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, artifact.fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    fun runToolchainSmokeTest() {
+        if (_isRunningSmokeTest.value) return
+        viewModelScope.launch {
+            _isRunningSmokeTest.value = true
+            runCatching {
+                buildEngine.runToolchainSmokeTest()
+            }.onSuccess { report ->
+                _smokeTestReport.value = report
+                _snackbarMessage.value = if (report.allPassed) {
+                    "Smoke test PASSED (${report.totalElapsedMs} ms)."
+                } else {
+                    "Smoke test FAILED — tap Share Smoke Report for details."
+                }
+            }.onFailure { err ->
+                _snackbarMessage.value = "Smoke test crashed: ${err.message ?: err.javaClass.simpleName}"
+            }
+            _isRunningSmokeTest.value = false
+        }
+    }
+
+    fun buildShareSmokeReportIntent(): Intent? {
+        val context = getApplication<Application>()
+        val report = _smokeTestReport.value ?: run {
+            _snackbarMessage.value = "Run the smoke test first."
+            return null
+        }
+        val reportFile = report.reportFile ?: File(context.cacheDir, "exports/toolchain_smoke_test_report.txt").also {
+            it.parentFile?.mkdirs()
+            it.writeText(report.formatTextReport())
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            reportFile
+        )
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "ZIP2APK Builder Smoke Test Report")
+            putExtra(Intent.EXTRA_TEXT, report.formatTextReport())
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

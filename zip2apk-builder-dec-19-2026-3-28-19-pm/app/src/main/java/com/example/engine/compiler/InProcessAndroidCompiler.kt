@@ -679,6 +679,8 @@ class InProcessAndroidCompiler {
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
+            } catch (oom: OutOfMemoryError) {
+                throw oom
             } catch (t: Throwable) {
                 val partialLog = kotlincOut.toString("UTF-8").trim()
                 val fullTrace = formatThrowableDetail(t)
@@ -693,11 +695,14 @@ class InProcessAndroidCompiler {
                 }
                 val logFile = saveLogFile(logsDir, "kotlinc.log", combinedLog, savedLogFiles)
                 val rootSummary = extractRootCauseSummary(t)
+                val crashReport = CompileErrorReportFormatter.formatToolchainCrash("K2JVMCompiler", rootSummary, combinedLog)
+                val errFile = CompileErrorReportFormatter.saveCompileErrorsFile(logsDir, crashReport)
+                savedLogFiles["compile_errors.txt"] = errFile
                 emitLogWithLimit("kotlinc-error", combinedLog, logFile, onLogLine)
                 onLogLine("Full Kotlin compiler log saved: ${logFile.absolutePath}")
                 return failure(
                     BuildStage.KOTLIN_JAVA_COMPILATION,
-                    "Kotlin compiler crashed on device: $rootSummary (full log: ${logFile.name})",
+                    "${crashReport.summaryText} (full log: ${logFile.name}, ${errFile.name})",
                     savedLogFiles
                 )
             }
@@ -712,14 +717,20 @@ class InProcessAndroidCompiler {
                 onLogLine("Full Kotlin compiler log saved: ${kotlincLogFile?.absolutePath}")
             }
             if (exitCode.code != 0) {
-                val primaryErr = extractPrimaryError(
-                    kotlincLog,
-                    "Kotlin compilation exited with ${exitCode.name}"
+                val report = CompileErrorReportFormatter.formatSourceErrors(
+                    toolName = "K2JVMCompiler",
+                    rawLog = kotlincLog,
+                    isKotlin = true,
+                    versionSubstitutions = dependencyBundle.versionSubstitutions,
+                    missingUnbundledLibraries = dependencyBundle.missingKnownUnbundled,
+                    fallbackMessage = extractPrimaryError(kotlincLog, "Kotlin compilation exited with ${exitCode.name}")
                 )
-                val suffix = kotlincLogFile?.let { " (full log: ${it.name})" }.orEmpty()
+                val errFile = CompileErrorReportFormatter.saveCompileErrorsFile(logsDir, report)
+                savedLogFiles["compile_errors.txt"] = errFile
+                val suffix = kotlincLogFile?.let { " (full log: ${it.name}, ${errFile.name})" } ?: " (full log: ${errFile.name})"
                 return failure(
                     BuildStage.KOTLIN_JAVA_COMPILATION,
-                    "$primaryErr$suffix",
+                    "${report.summaryText}$suffix",
                     savedLogFiles
                 )
             }
@@ -775,6 +786,8 @@ class InProcessAndroidCompiler {
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
+            } catch (oom: OutOfMemoryError) {
+                throw oom
             } catch (t: Throwable) {
                 val partialErr = buildString {
                     val outText = ecjOut.toString().trim()
@@ -786,11 +799,14 @@ class InProcessAndroidCompiler {
                 }
                 val logFile = saveLogFile(logsDir, "ecj.log", partialErr, savedLogFiles)
                 val rootSummary = extractRootCauseSummary(t)
+                val crashReport = CompileErrorReportFormatter.formatToolchainCrash("Java ECJ", rootSummary, partialErr)
+                val errFile = CompileErrorReportFormatter.saveCompileErrorsFile(logsDir, crashReport)
+                savedLogFiles["compile_errors.txt"] = errFile
                 emitLogWithLimit("ecj-error", partialErr, logFile, onLogLine)
                 onLogLine("Full ECJ compiler log saved: ${logFile.absolutePath}")
                 return failure(
                     BuildStage.KOTLIN_JAVA_COMPILATION,
-                    "Java ECJ compiler crashed on device: $rootSummary (full log: ${logFile.name})",
+                    "${crashReport.summaryText} (full log: ${logFile.name}, ${errFile.name})",
                     savedLogFiles
                 )
             }
@@ -813,11 +829,20 @@ class InProcessAndroidCompiler {
                 emitLogWithLimit("ecj", combinedEcj, ecjLogFile, onLogLine)
             }
             if (!ecjOk) {
-                val primaryErr = extractPrimaryError(combinedEcj, "Java ECJ compilation failed.")
-                val suffix = ecjLogFile?.let { " (full log: ${it.name})" }.orEmpty()
+                val report = CompileErrorReportFormatter.formatSourceErrors(
+                    toolName = "Java ECJ",
+                    rawLog = combinedEcj,
+                    isKotlin = false,
+                    versionSubstitutions = dependencyBundle.versionSubstitutions,
+                    missingUnbundledLibraries = dependencyBundle.missingKnownUnbundled,
+                    fallbackMessage = extractPrimaryError(combinedEcj, "Java ECJ compilation failed.")
+                )
+                val errFile = CompileErrorReportFormatter.saveCompileErrorsFile(logsDir, report)
+                savedLogFiles["compile_errors.txt"] = errFile
+                val suffix = ecjLogFile?.let { " (full log: ${it.name}, ${errFile.name})" } ?: " (full log: ${errFile.name})"
                 return failure(
                     BuildStage.KOTLIN_JAVA_COMPILATION,
-                    "$primaryErr$suffix",
+                    "${report.summaryText}$suffix",
                     savedLogFiles
                 )
             }
@@ -969,11 +994,17 @@ class InProcessAndroidCompiler {
                     .setDisableMinification(true)
                     .setOutput(dexDebugDir.toPath(), OutputMode.DexIndexed)
                 if (debugRuleFiles.isNotEmpty()) debugR8Builder.addProguardConfigurationFiles(debugRuleFiles)
-                withCompilerClassLoader { R8.run(debugR8Builder.build()) }
+                com.example.engine.build.BuildLogDeduper.runWithHeartbeat(
+                    label = "R8 Debug",
+                    intervalMs = COMPILER_HEARTBEAT_INTERVAL_MS,
+                    onHeartbeat = onLogLine
+                ) {
+                    withCompilerClassLoader { R8.run(debugR8Builder.build()) }
+                }
                 debugShrunk = dexDebugDir.listFiles()?.any { it.isFile && it.name.endsWith(".dex") } == true
                 if (debugShrunk) onLogLine("Debug DEX tree-shaken with R8 (-dontobfuscate -dontoptimize).")
             } catch (t: Throwable) {
-                if (t is OutOfMemoryError) throw t
+                if (t is kotlinx.coroutines.CancellationException || t is OutOfMemoryError) throw t
                 onLogLine(
                     "[r8-debug-WARN] Debug tree-shaking failed (${debugR8Errors.firstOrNull() ?: extractRootCauseSummary(t)}); " +
                         "using plain D8 debug instead."
@@ -990,10 +1021,17 @@ class InProcessAndroidCompiler {
                 .addProgramFiles(debugProgramPaths)
                 .setOutput(dexDebugDir.toPath(), OutputMode.DexIndexed)
                 .build()
-            withCompilerClassLoader {
-                D8.run(d8DebugCmd)
+            com.example.engine.build.BuildLogDeduper.runWithHeartbeat(
+                label = "D8 Debug",
+                intervalMs = COMPILER_HEARTBEAT_INTERVAL_MS,
+                onHeartbeat = onLogLine
+            ) {
+                withCompilerClassLoader {
+                    D8.run(d8DebugCmd)
+                }
             }
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException || t is OutOfMemoryError) throw t
             val fullTrace = buildString {
                 if (debugD8Errors.isNotEmpty()) {
                     appendLine("=== D8 Debug Diagnostics ===")
@@ -1104,7 +1142,13 @@ class InProcessAndroidCompiler {
                         r8CmdBuilder.addProguardConfigurationFiles(r8ConfigFiles)
                     }
                     withCompilerClassLoader {
+                    com.example.engine.build.BuildLogDeduper.runWithHeartbeat(
+                        label = "R8 Release",
+                        intervalMs = COMPILER_HEARTBEAT_INTERVAL_MS,
+                        onHeartbeat = onLogLine
+                    ) {
                         R8.run(r8CmdBuilder.build())
+                    }
                     }
                     if (r8Warnings.isNotEmpty()) {
                         val warnLog = saveLogFile(
@@ -1128,7 +1172,7 @@ class InProcessAndroidCompiler {
                     }
                     break
                 } catch (t: Throwable) {
-                    if (t is OutOfMemoryError) throw t
+                    if (t is kotlinx.coroutines.CancellationException || t is OutOfMemoryError) throw t
                     if (!r8Lenient) {
                         r8Lenient = true
                         onLogLine(
@@ -1174,7 +1218,13 @@ class InProcessAndroidCompiler {
                         .setOutput(dexReleaseDir.toPath(), OutputMode.DexIndexed)
                         .build()
                     withCompilerClassLoader {
+                    com.example.engine.build.BuildLogDeduper.runWithHeartbeat(
+                        label = "D8 Release",
+                        intervalMs = COMPILER_HEARTBEAT_INTERVAL_MS,
+                        onHeartbeat = onLogLine
+                    ) {
                         D8.run(cmd)
+                    }
                     }
                     val produced = dexReleaseDir.listFiles()?.filter { it.isFile && it.name.endsWith(".dex") }.orEmpty()
                     if (produced.isEmpty()) {
@@ -1184,6 +1234,7 @@ class InProcessAndroidCompiler {
                         Result.success(produced)
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException || t is OutOfMemoryError) throw t
                     Result.failure(t)
                 }
             }
@@ -1395,6 +1446,7 @@ class InProcessAndroidCompiler {
                         aabWarning = "Release AAB used opt-in Debug DEX fallback because D8 RELEASE mode failed (see d8_release.log)."
                     }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException || t is OutOfMemoryError) throw t
                     val detail = extractRootCauseSummary(t)
                     val aabLog = saveLogFile(logsDir, "aab.log", formatThrowableDetail(t), savedLogFiles)
                     aabWarning = "Release AAB packaging failed: $detail (full log: ${aabLog.name})"

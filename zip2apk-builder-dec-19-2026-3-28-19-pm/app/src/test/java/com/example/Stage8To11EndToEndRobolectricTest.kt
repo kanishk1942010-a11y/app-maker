@@ -21,13 +21,19 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
- * Step 5 end-to-end verification for Stages 8-11 (DEX, APK/AAB packaging, signing, verification)
- * covering both a zero-dependency Java-only project (JavaTestApp) and sample-kotlin-app.zip.
+ * Step 8 end-to-end verification for Stages 1-11 (analysis, AAPT2, Kotlin/ECJ, D8/R8,
+ * APK/AAB packaging, apksig v2+v3 & jarsigner verification) across:
+ * 1. JavaTestApp.zip (Java-only, layout + assets + res/raw + 2 activities)
+ * 2. QuickCalcBasic.zip (plain Kotlin + XML layout)
+ * 3. TaskFlowCompose.zip (Jetpack Compose + Material3 @Composable)
+ * 4. sample-kotlin-app.zip (existing regression sample)
+ * 5. Best-effort AppCompat + XML + viewBinding = true sample
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -36,37 +42,98 @@ class Stage8To11EndToEndRobolectricTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun `java test app with zero dependencies builds debug apk release apk and release aab`() = runBlocking {
+    fun `java test app zip builds debug apk release apk and release aab with assets and raw`() = runBlocking {
+        val zipFile = locateTestResourceZip("JavaTestApp.zip")
+        val artifacts = runFullBuildAndVerify("JavaTestApp.zip", zipFile)
+
+        val debugEntries = readZipEntries(artifacts.debugApk)
+        val releaseEntries = readZipEntries(artifacts.releaseApk)
+
+        assertTrue("JavaTestApp Debug APK missing assets/hello.txt", debugEntries.contains("assets/hello.txt"))
+        assertTrue("JavaTestApp Debug APK missing res/raw/tips.txt", debugEntries.contains("res/raw/tips.txt"))
+        assertTrue("JavaTestApp Release APK missing assets/hello.txt", releaseEntries.contains("assets/hello.txt"))
+        assertTrue("JavaTestApp Release APK missing res/raw/tips.txt", releaseEntries.contains("res/raw/tips.txt"))
+
+        val debugAssetText = readZipEntryText(artifacts.debugApk, "assets/hello.txt")
+        val debugRawText = readZipEntryText(artifacts.debugApk, "res/raw/tips.txt")
+        assertTrue("Unexpected asset content: $debugAssetText", debugAssetText.contains("Hello asset from JavaTestApp!"))
+        assertTrue("Unexpected raw content: $debugRawText", debugRawText.contains("Tip: Keep activities lightweight."))
+    }
+
+    @Test
+    fun `quick calc basic kotlin zip builds debug apk release apk and release aab`() = runBlocking<Unit> {
+        val zipFile = locateTestResourceZip("QuickCalcBasic.zip")
+        runFullBuildAndVerify("QuickCalcBasic.zip", zipFile)
+    }
+
+    @Test
+    fun `task flow compose material3 zip builds debug apk release apk and release aab with material3 dex`() = runBlocking {
+        val zipFile = locateTestResourceZip("TaskFlowCompose.zip")
+        val artifacts = runFullBuildAndVerify("TaskFlowCompose.zip", zipFile)
+
+        assertTrue(
+            "TaskFlowCompose Debug APK classes*.dex missing androidx/compose/material3",
+            dexContainsToken(artifacts.debugApk, "androidx/compose/material3")
+        )
+        assertTrue(
+            "TaskFlowCompose Release APK classes*.dex missing androidx/compose/material3",
+            dexContainsToken(artifacts.releaseApk, "androidx/compose/material3")
+        )
+    }
+
+    @Test
+    fun `sample kotlin app zip builds debug apk release apk and release aab with verified signatures`() = runBlocking<Unit> {
+        val sampleZipFile = listOf(
+            File("../sample-kotlin-app.zip"),
+            File("sample-kotlin-app.zip")
+        ).firstOrNull { it.isFile } ?: error("sample-kotlin-app.zip not found")
+
+        runFullBuildAndVerify("sample-kotlin-app.zip", sampleZipFile)
+    }
+
+    @Test
+    fun `appcompat xml with viewbinding builds debug apk release apk and release aab`() = runBlocking {
         val projectZipBytes = createZipBytes(
-            "settings.gradle" to """
-                rootProject.name = "JavaTestApp"
-                include ':app'
+            "settings.gradle.kts" to """
+                rootProject.name = "AppCompatVbDemo"
+                include(":app")
             """.trimIndent().toByteArray(),
-            "build.gradle" to """
-                buildscript {
-                    repositories { google(); mavenCentral() }
+            "build.gradle.kts" to """
+                plugins {
+                    id("com.android.application") version "8.9.1" apply false
                 }
             """.trimIndent().toByteArray(),
-            "app/build.gradle" to """
-                apply plugin: 'com.android.application'
+            "gradle.properties" to """
+                android.useAndroidX=true
+            """.trimIndent().toByteArray(),
+            "app/build.gradle.kts" to """
+                plugins {
+                    id("com.android.application")
+                }
                 android {
-                    namespace "com.demo.javatestapp"
-                    compileSdk 35
+                    namespace = "com.demo.appcompatvb"
+                    compileSdk = 36
                     defaultConfig {
-                        applicationId "com.demo.javatestapp"
-                        minSdk 26
-                        targetSdk 35
-                        versionCode 1
-                        versionName "1.0"
+                        applicationId = "com.demo.appcompatvb"
+                        minSdk = 26
+                        targetSdk = 36
+                        versionCode = 1
+                        versionName = "1.0"
+                    }
+                    buildFeatures {
+                        viewBinding = true
                     }
                 }
                 dependencies {
+                    implementation("androidx.appcompat:appcompat:1.6.1")
                 }
             """.trimIndent().toByteArray(),
             "app/src/main/AndroidManifest.xml" to """
                 <?xml version="1.0" encoding="utf-8"?>
                 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-                    <application android:label="@string/app_name">
+                    <application
+                        android:label="@string/app_name"
+                        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
                         <activity android:name=".MainActivity" android:exported="true">
                             <intent-filter>
                                 <action android:name="android.intent.action.MAIN" />
@@ -78,8 +145,8 @@ class Stage8To11EndToEndRobolectricTest {
             """.trimIndent().toByteArray(),
             "app/src/main/res/values/strings.xml" to """
                 <resources>
-                    <string name="app_name">JavaTestApp</string>
-                    <string name="hello_msg">Hello from JavaTestApp</string>
+                    <string name="app_name">AppCompatVbDemo</string>
+                    <string name="greeting">Hello ViewBinding + AppCompat</string>
                 </resources>
             """.trimIndent().toByteArray(),
             "app/src/main/res/layout/activity_main.xml" to """
@@ -87,52 +154,63 @@ class Stage8To11EndToEndRobolectricTest {
                 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
-                    android:orientation="vertical">
+                    android:orientation="vertical"
+                    android:padding="16dp">
                     <TextView
-                        android:id="@+id/statusText"
+                        android:id="@+id/titleView"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="@string/hello_msg" />
+                        android:text="@string/greeting" />
                 </LinearLayout>
             """.trimIndent().toByteArray(),
-            "app/src/main/java/com/demo/javatestapp/MainActivity.java" to """
-                package com.demo.javatestapp;
+            "app/src/main/java/com/demo/appcompatvb/MainActivity.kt" to """
+                package com.demo.appcompatvb
 
-                import android.app.Activity;
-                import android.os.Bundle;
-                import android.widget.TextView;
+                import android.os.Bundle
+                import androidx.appcompat.app.AppCompatActivity
+                import com.demo.appcompatvb.databinding.ActivityMainBinding
 
-                public class MainActivity extends Activity {
-                    @Override
-                    protected void onCreate(Bundle savedInstanceState) {
-                        super.onCreate(savedInstanceState);
-                        setContentView(R.layout.activity_main);
-                        TextView tv = findViewById(R.id.statusText);
-                        tv.setText(getString(R.string.hello_msg) + " v" + BuildConfig.VERSION_NAME);
+                class MainActivity : AppCompatActivity() {
+                    override fun onCreate(savedInstanceState: Bundle?) {
+                        super.onCreate(savedInstanceState)
+                        val binding = ActivityMainBinding.inflate(layoutInflater)
+                        setContentView(binding.root)
+                        binding.titleView.text = getString(R.string.greeting)
                     }
                 }
             """.trimIndent().toByteArray()
         )
 
-        val inputZip = File(context.cacheDir, "JavaTestApp.zip").apply { writeBytes(projectZipBytes) }
+        val inputZip = File(context.cacheDir, "AppCompatVbDemo.zip").apply { writeBytes(projectZipBytes) }
         try {
-            runFullBuildAndVerify("JavaTestApp", inputZip)
+            val artifacts = runFullBuildAndVerify("AppCompatVbDemo.zip", inputZip)
+            assertTrue(
+                "AppCompatVbDemo Debug APK classes*.dex missing ActivityMainBinding",
+                dexContainsToken(artifacts.debugApk, "ActivityMainBinding")
+            )
         } finally {
             inputZip.delete()
         }
     }
 
-    @Test
-    fun `sample kotlin app zip builds debug apk release apk and release aab with verified signatures`() = runBlocking {
-        val sampleZipFile = listOf(
-            File("../sample-kotlin-app.zip"),
-            File("sample-kotlin-app.zip")
-        ).firstOrNull { it.isFile } ?: error("sample-kotlin-app.zip not found")
+    private data class VerifiedArtifacts(
+        val debugApk: File,
+        val releaseApk: File,
+        val releaseAab: File
+    )
 
-        runFullBuildAndVerify("sample-kotlin-app.zip", sampleZipFile)
+    private fun locateTestResourceZip(name: String): File {
+        val candidates = listOf(
+            File("src/test/resources/$name"),
+            File("app/src/test/resources/$name")
+        )
+        candidates.firstOrNull { it.isFile }?.let { return it }
+        val url = javaClass.classLoader?.getResource(name)
+            ?: error("Test resource zip not found: $name")
+        return File(url.toURI())
     }
 
-    private suspend fun runFullBuildAndVerify(label: String, inputZip: File) {
+    private suspend fun runFullBuildAndVerify(label: String, inputZip: File): VerifiedArtifacts {
         val jniCandidates = listOf(
             File("src/main/jniLibs/x86_64"),
             File("app/src/main/jniLibs/x86_64")
@@ -190,6 +268,12 @@ class Stage8To11EndToEndRobolectricTest {
             verifyApkArtifact("$label Debug APK", debugFile, verifier, signer)
             verifyApkArtifact("$label Release APK", releaseFile, verifier, signer)
             verifyAabArtifact("$label Release AAB", aabFile, verifier)
+
+            return VerifiedArtifacts(
+                debugApk = debugFile,
+                releaseApk = releaseFile,
+                releaseAab = aabFile
+            )
         } finally {
             org.robolectric.util.ReflectionHelpers.setStaticField(
                 android.os.Build::class.java,
@@ -210,15 +294,17 @@ class Stage8To11EndToEndRobolectricTest {
         val structCheck = verifier.verifyApk(apkFile)
         assertTrue("[$label] structural verify failed: ${structCheck.reason}", structCheck.isValid)
 
-        val entries = ZipFile(apkFile).use { zf ->
-            zf.entries().asSequence().map { it.name }.toSet()
-        }
+        val entries = readZipEntries(apkFile)
         assertTrue("[$label] missing classes.dex (entries=${entries.take(15)})", entries.contains("classes.dex"))
         assertTrue("[$label] missing resources.arsc (entries=${entries.take(15)})", entries.contains("resources.arsc"))
         assertTrue("[$label] missing AndroidManifest.xml (entries=${entries.take(15)})", entries.contains("AndroidManifest.xml"))
 
         val sigCheck = signer.verifySignedApk(apkFile)
         assertTrue("[$label] signature verify failed: ${sigCheck.errors}", sigCheck.verified)
+        assertTrue(
+            "[$label] expected v2 and v3 signatures, got: ${sigCheck.schemeSummary}",
+            sigCheck.schemeSummary.contains("v2") && sigCheck.schemeSummary.contains("v3")
+        )
         assertNotNull("[$label] signerSha256 missing", sigCheck.signerSha256)
 
         println(
@@ -237,9 +323,7 @@ class Stage8To11EndToEndRobolectricTest {
         val structCheck = verifier.verifyAab(aabFile)
         assertTrue("[$label] AAB structural verify failed: ${structCheck.reason}", structCheck.isValid)
 
-        val entries = ZipFile(aabFile).use { zf ->
-            zf.entries().asSequence().map { it.name }.toSet()
-        }
+        val entries = readZipEntries(aabFile)
         assertTrue("[$label] missing BundleConfig.pb", entries.contains("BundleConfig.pb"))
         assertTrue("[$label] missing base/manifest/AndroidManifest.xml", entries.contains("base/manifest/AndroidManifest.xml"))
         assertTrue("[$label] missing base/resources.pb", entries.contains("base/resources.pb"))
@@ -270,6 +354,26 @@ class Stage8To11EndToEndRobolectricTest {
             "VERIFIED [$label]: file=${aabFile.name}, bytes=${aabFile.length()}, " +
                 "dexCount=${structCheck.dexCount}, $jarsignerStatus"
         )
+    }
+
+    private fun readZipEntries(file: File): Set<String> = ZipFile(file).use { zf ->
+        zf.entries().asSequence().map { it.name }.toSet()
+    }
+
+    private fun readZipEntryText(file: File, entryName: String): String = ZipFile(file).use { zf ->
+        val entry = zf.getEntry(entryName) ?: error("Entry $entryName missing from ${file.name}")
+        zf.getInputStream(entry).bufferedReader(StandardCharsets.UTF_8).readText()
+    }
+
+    private fun dexContainsToken(apkFile: File, token: String): Boolean {
+        return ZipFile(apkFile).use { zf ->
+            zf.entries().asSequence()
+                .filter { it.name.matches(Regex("classes\\d*\\.dex")) }
+                .any { entry ->
+                    val bytes = zf.getInputStream(entry).readBytes()
+                    String(bytes, StandardCharsets.ISO_8859_1).contains(token)
+                }
+        }
     }
 
     private fun createZipBytes(vararg entries: Pair<String, ByteArray>): ByteArray {

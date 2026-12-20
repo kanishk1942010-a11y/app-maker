@@ -324,8 +324,19 @@ class AndroidProjectAnalyzer {
             usesKotlinSerialization = usesKotlinSerialization,
             usesSafeArgs = usesSafeArgs,
             usesCoreLibraryDesugaring = usesCoreLibraryDesugaring,
-            usesMultidex = usesMultidex
+            usesMultidex = usesMultidex,
+            isBuilderOwnSource = detectBuilderOwnSource(listOfNotNull(rootBuildFile, File(projectRoot, "app/build.gradle.kts"), File(projectRoot, "app/build.gradle")) + allFiles.filter { it.name == "build.gradle.kts" || it.name == "build.gradle" })
         )
+    }
+
+    private fun detectBuilderOwnSource(gradleFiles: List<File>): Boolean {
+        val markers = listOf("kotlinCompilerRaw", "PatchKotlinCompilerTask", "ArtPatchTask")
+        return gradleFiles.distinctBy { it.absolutePath }.any { f ->
+            f.isFile && runCatching {
+                val text = f.readText()
+                markers.any { text.contains(it) }
+            }.getOrDefault(false)
+        }
     }
 
     private fun resolveEffectiveProjectRoot(extractedRoot: File): File {

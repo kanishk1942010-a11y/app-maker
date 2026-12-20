@@ -58,4 +58,7 @@
     <string name="download_and_continue">Download &amp; Continue</string>
     <string name="internet_cache_note">Downloaded libraries are cached locally so future builds stay offline.</string>
     <string name="clear_online_cache">Clear Cache</string>
+    <string name="run_smoke_test">Run toolchain smoke test</string>
+    <string name="running_smoke_test">Running smoke test…</string>
+    <string name="share_smoke_report">Share Smoke Report</string>
 </resources>

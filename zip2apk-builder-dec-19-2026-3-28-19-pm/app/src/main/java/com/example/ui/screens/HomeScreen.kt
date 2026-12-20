@@ -112,6 +112,7 @@ fun HomeScreen(
     onOpenInternetSettingsClick: () -> Unit = {},
     onRetryBuildWithInternetClick: () -> Unit = {},
     onCancelInternetPromptClick: () -> Unit = {},
+    onCancelBuildClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -175,6 +176,47 @@ fun HomeScreen(
                     isBuilding = uiState.isBuilding,
                     onClick = onStartApkClick
                 )
+
+                if (uiState.isBuilding) {
+                    var elapsedSeconds by remember { mutableStateOf(0L) }
+                    LaunchedEffect(uiState.isBuilding) {
+                        elapsedSeconds = 0L
+                        while (true) {
+                            kotlinx.coroutines.delay(1000L)
+                            elapsedSeconds++
+                        }
+                    }
+                    val activeStageIndex = uiState.pipeline.stages.indexOfFirst { it.status == StageStatus.ACTIVE }
+                    val activeStageNumber = if (activeStageIndex >= 0) activeStageIndex + 1 else 7
+                    val sourceCount = (uiState.pipeline.detectedProject?.kotlinFileCount ?: 0) +
+                        (uiState.pipeline.detectedProject?.javaFileCount ?: 0)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = com.example.engine.build.BuildLogDeduper.formatStageElapsedLabel(
+                                stageNumber = activeStageNumber,
+                                sourceCount = sourceCount,
+                                elapsedSeconds = elapsedSeconds
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("build_elapsed_label")
+                        )
+                        OutlinedButton(
+                            onClick = onCancelBuildClick,
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("cancel_build_button")
+                        ) {
+                            Text(stringResource(R.string.cancel_action))
+                        }
+                    }
+                }
 
                 BuildProgressSection(
                     stages = uiState.pipeline.stages,
@@ -1274,10 +1316,29 @@ private fun BuildStatusSection(
                         InfoBadge(label = "Unbundled (${detectedProject.unsupportedLibraries.size})")
                     }
                 }
+                if (detectedProject.unsupportedLibraries.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        detectedProject.unsupportedLibraries.forEach { lib ->
+                            val status = detectedProject.unbundledLibraryStatuses[lib] ?: "missing"
+                            val tint = when (status) {
+                                "bundled" -> semantic.success
+                                "downloaded online" -> MaterialTheme.colorScheme.primary
+                                else -> semantic.warning
+                            }
+                            Text(
+                                text = "• $lib — $status",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tint
+                            )
+                        }
+                    }
+                }
             }
 
             AnimatedVisibility(visible = showLogs && logs.isNotEmpty()) {
-                val previewLogs = logs.takeLast(120)
+                val deduped = remember(logs) { com.example.engine.build.BuildLogDeduper.dedupeLogs(logs) }
+                var expandSubstitutions by remember { mutableStateOf(false) }
+                val previewLogs = deduped.mainLines.takeLast(120)
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = semantic.terminalSurface,
@@ -1289,9 +1350,37 @@ private fun BuildStatusSection(
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (logs.size > previewLogs.size) {
+                        if (deduped.substitutedVersionDetails.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = { expandSubstitutions = !expandSubstitutions },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("toggle_substituted_versions_button")
+                            ) {
+                                Text(
+                                    text = if (expandSubstitutions) {
+                                        "Hide ${deduped.substitutedCount} version substitution detail(s)"
+                                    } else {
+                                        deduped.summaryLine ?: "${deduped.substitutedCount} versions substituted"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            if (expandSubstitutions) {
+                                deduped.substitutedVersionDetails.forEach { detail ->
+                                    Text(
+                                        text = detail,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semantic.warning
+                                    )
+                                }
+                            }
+                        }
+                        if (deduped.mainLines.size > previewLogs.size) {
                             Text(
-                                text = "Showing last ${previewLogs.size} of ${logs.size} lines (full log saved to file)",
+                                text = "Showing last ${previewLogs.size} of ${deduped.mainLines.size} lines (full log saved to file)",
                                 fontFamily = JetBrainsMonoFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary

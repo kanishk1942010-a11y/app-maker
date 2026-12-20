@@ -113,6 +113,8 @@ class LocalBuildEngine(
                     sha256Fingerprint = id.sha256Fingerprint
                 )
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
@@ -215,6 +217,8 @@ class LocalBuildEngine(
             val assessment = toolchainManager.inspectEnvironment(initializeKeystore = true)
             _snapshot.update { it.copy(toolchainAssessment = assessment) }
             Result.success(assessment)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
@@ -387,6 +391,17 @@ class LocalBuildEngine(
                     "compose=${projectInfo.usesCompose}, viewBinding=${projectInfo.usesViewBinding}"
             )
             projectInfo.warnings.forEach { w -> log("[analyze-WARN] $w") }
+            if (projectInfo.isBuilderOwnSource) {
+                val msg = BuildPreflight.checkBuilderOwnSource(projectInfo).first().message
+                log("[BLOCKED] [BUILDER_SELF_SOURCE] $msg")
+                setStage(BuildStage.PROJECT_ANALYSIS, StageStatus.BLOCKED, "Builder source blocked")
+                failBuild(
+                    BuildStage.PROJECT_ANALYSIS,
+                    "ZIP2APK Builder own source detected",
+                    msg
+                )
+                return@withContext
+            }
             if (!projectInfo.projectType.isSupportedNativeAndroid) {
                 failBuild(
                     BuildStage.PROJECT_ANALYSIS,
@@ -543,11 +558,20 @@ class LocalBuildEngine(
                     )
                     log("Fetching ${missingList.size} missing coordinate(s) from Maven repositories...")
                     val localRepos = listOfNotNull(paths.m2RepositoryDir)
+                    val projectRootDir = File(projectInfo.projectRootPath)
+                    val versionCatalogVersions = com.example.engine.gradle.OnlineMavenFetcher.parseVersionCatalogVersions(
+                        File(projectRootDir, "gradle/libs.versions.toml")
+                    )
+                    val gradleProps = com.example.engine.gradle.OnlineMavenFetcher.parseGradleProperties(
+                        File(projectRootDir, "gradle.properties")
+                    )
                     val fetchResult = onlineMavenFetcher.fetchMissingArtifacts(
                         missingCoordinates = missingList,
                         cacheDir = onlineM2CacheDir,
                         existingLocalM2Dirs = localRepos,
                         minSdk = projectInfo.minSdk ?: 24,
+                        versionCatalogVersions = versionCatalogVersions,
+                        gradleProperties = gradleProps,
                         onProgress = { downloaded, pending, coord ->
                             setStage(
                                 BuildStage.DEPENDENCY_RESOLUTION,
@@ -606,6 +630,27 @@ class LocalBuildEngine(
                 }
             }
 
+            // Compute Inspector status for each detected unbundled library family.
+            if (projectInfo.unsupportedLibraries.isNotEmpty()) {
+                val missingLower = depBundle.missingKnownUnbundled.map { it.lowercase() }.toSet()
+                val onlineCachedJars = onlineM2CacheDir.takeIf { it.isDirectory }
+                    ?.walkTopDown()?.filter { it.isFile && (it.extension == "jar" || it.extension == "aar") }
+                    ?.map { it.path.lowercase() }?.toList().orEmpty()
+                val statuses = linkedMapOf<String, String>()
+                projectInfo.unsupportedLibraries.forEach { lib ->
+                    val key = lib.substringBefore(" ").lowercase()
+                    val isMissing = missingLower.any { it.contains(key) || lib.lowercase().contains(it) }
+                    val isOnline = onlineCachedJars.any { it.contains(key.replace('.', '/')) || it.contains(key.replace(':', '/')) }
+                    statuses[lib] = when {
+                        isMissing -> "missing"
+                        isOnline -> "downloaded online"
+                        else -> "bundled"
+                    }
+                }
+                val enrichedProject = projectInfo.copy(unbundledLibraryStatuses = statuses)
+                _snapshot.update { it.copy(detectedProject = enrichedProject) }
+            }
+
             // ── Preflight Compatibility Checks ─────────────────────────────────────────────────
             val preflightIssues = BuildPreflight.runAll(
                 info = projectInfo,
@@ -618,6 +663,10 @@ class LocalBuildEngine(
             val preflightWarnings = preflightIssues
                 .filter { it.severity == BuildPreflight.Severity.WARN }
                 .map { "[${it.code}] ${it.message}" }
+            val versionSubCount = preflightWarnings.count { it.contains("VERSION_MINOR_SUBSTITUTED") }
+            if (versionSubCount > 0) {
+                log("[preflight-INFO] $versionSubCount version${if (versionSubCount == 1) "" else "s"} substituted (expand log details for list).")
+            }
             preflightWarnings.forEach { log("[preflight-WARN] $it") }
 
             val preflightBlockers = preflightIssues.filter { it.severity == BuildPreflight.Severity.BLOCK }
@@ -867,12 +916,25 @@ class LocalBuildEngine(
             }
 
             _snapshot.update { it.copy(statusState = BuildStatusState.Succeeded(result)) }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            val activeStage = _snapshot.value.stages
+                .firstOrNull { it.status == StageStatus.ACTIVE }?.stage
+                ?: BuildStage.KOTLIN_JAVA_COMPILATION
+            log("[CANCELLED] Build cancelled by user.")
+            failBuild(activeStage, "Build cancelled", "Build was cancelled by user.")
+            throw ce
         } catch (t: Throwable) {
             val activeStage = _snapshot.value.stages
                 .firstOrNull { it.status == StageStatus.ACTIVE }?.stage
                 ?: BuildStage.ZIP_VALIDATION
-            val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
-            failBuild(activeStage, "Unexpected build error", errMsg)
+            if (BuildLogDeduper.isOutOfMemory(t)) {
+                val oomMsg = BuildLogDeduper.formatOomMessage()
+                log("[OOM] $oomMsg")
+                failBuild(activeStage, "Out of memory", oomMsg)
+            } else {
+                val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t::class.java.simpleName
+                failBuild(activeStage, "Unexpected build error", errMsg)
+            }
         } finally {
             runCatching { workspaceDir.deleteRecursively() }
         }
@@ -900,6 +962,33 @@ class LocalBuildEngine(
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
+
+    suspend fun runToolchainSmokeTest(): ToolchainSmokeTestRunner.SmokeTestReport =
+        withContext(Dispatchers.IO) {
+            val paths = toolchainManager.resolveRunnablePaths()
+            val kotlinStdlibJars = buildList {
+                val repoDir = paths.m2RepositoryDir
+                if (repoDir != null && repoDir.isDirectory) {
+                    val stdlibDir = File(repoDir, "org/jetbrains/kotlin/kotlin-stdlib")
+                    if (stdlibDir.isDirectory) {
+                        val newest = stdlibDir.walkTopDown()
+                            .filter { it.isFile && it.extension == "jar" && !it.name.endsWith("-sources.jar") }
+                            .sortedByDescending { it.path }
+                            .firstOrNull()
+                        if (newest != null) add(newest)
+                    }
+                }
+            }
+            val reportFile = File(context.cacheDir, "exports/toolchain_smoke_test_report.txt")
+            val deviceInfo = ToolchainSmokeTestRunner.collectDeviceInfo(context)
+            ToolchainSmokeTestRunner.run(
+                workRoot = context.cacheDir,
+                androidJar = paths.androidJar,
+                extraKotlinClasspath = kotlinStdlibJars,
+                deviceInfo = deviceInfo,
+                reportOutputFile = reportFile
+            )
+        }
 }
 
 fun formatBytes(bytes: Long): String {

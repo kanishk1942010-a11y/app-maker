@@ -21,13 +21,13 @@ class CompilerSelfTestUnitTest {
     }
 
     @Test
-    fun `all 5 key Kotlin compiler classes pass startup self-test on current classpath`() {
+    fun `all 12 key toolchain classes pass startup self-test on current classpath`() {
         val result = CompilerSelfTest.verify()
         assertTrue(
             "Expected CompilerSelfTest to pass, but failed: ${result.summaryMessage}",
             result.passed
         )
-        assertEquals(5, result.checkedClasses.size)
+        assertEquals(12, result.checkedClasses.size)
         assertTrue(result.summaryMessage.contains("OK"))
     }
 
@@ -76,6 +76,46 @@ class CompilerSelfTestUnitTest {
         assertFalse(result.passed)
         assertEquals(
             "Missing compiler class gnu.trove.TObjectHashingStrategy (dependency org.jetbrains.intellij.deps:trove4j)",
+            result.summaryMessage
+        )
+    }
+
+    @Test
+    fun `missing ECJ D8 and apksig classes report exact dependency names`() {
+        val targets = listOf(
+            "org.eclipse.jdt.internal.compiler.batch.FileSystem" to "org.eclipse.jdt:ecj (ART-patched)",
+            "com.android.tools.r8.D8" to "com.android.tools:r8",
+            "com.android.apksig.ApkSigner" to "com.android.tools.build:apksig"
+        )
+        for ((cls, expectedDep) in targets) {
+            val loader = BlockingClassLoader(CompilerSelfTest::class.java.classLoader!!, setOf(cls))
+            val result = CompilerSelfTest.verify(
+                requiredClasses = listOf(CompilerSelfTest.RequiredClass(cls, expectedDep)),
+                classLoader = loader
+            )
+            assertFalse("Expected failure for $cls", result.passed)
+            assertEquals("Missing compiler class $cls (dependency $expectedDep)", result.summaryMessage)
+        }
+    }
+
+    @Test
+    fun `class initialization error is distinguished from missing class`() {
+        val target = "org.eclipse.jdt.internal.compiler.batch.FileSystem"
+        val result = CompilerSelfTest.verify(
+            requiredClasses = listOf(CompilerSelfTest.RequiredClass(target, "org.eclipse.jdt:ecj (ART-patched)")),
+            classLoader = object : ClassLoader(CompilerSelfTest::class.java.classLoader!!) {
+                override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                    if (name == target) {
+                        throw ExceptionInInitializerError(IllegalStateException("bad static table"))
+                    }
+                    return super.loadClass(name, resolve)
+                }
+            }
+        )
+        assertFalse(result.passed)
+        assertTrue(result.failures.single().isInitFailure)
+        assertEquals(
+            "Class $target failed to initialize: IllegalStateException: bad static table",
             result.summaryMessage
         )
     }

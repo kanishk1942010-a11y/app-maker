@@ -23,12 +23,15 @@ plugins {
   alias(libs.plugins.google.devtools.ksp)
 }
 
-abstract class PatchKotlinCompilerTask : DefaultTask() {
+abstract class ArtPatchTask : DefaultTask() {
   @get:InputFiles
   abstract val inputJars: ConfigurableFileCollection
 
   @get:org.gradle.api.tasks.Input
   abstract val mappingRulesVersion: org.gradle.api.provider.Property<String>
+
+  @get:org.gradle.api.tasks.Input
+  abstract val applyPathUtilPatch: org.gradle.api.provider.Property<Boolean>
 
   @get:OutputFile
   abstract val outputJar: RegularFileProperty
@@ -66,6 +69,7 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
       }
     }
 
+    val doPathUtil = applyPathUtilPatch.get()
     var patchedPathUtil = false
     val seenEntries = HashSet<String>()
     ZipFile(srcJar).use { zf ->
@@ -82,7 +86,7 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
           val rawBytes = zf.getInputStream(entry).use { it.readBytes() }
           val outBytes = if (entry.name.endsWith(".class") && entry.name != "module-info.class") {
             val cr = ClassReader(rawBytes)
-            if (entry.name == "org/jetbrains/kotlin/utils/PathUtil.class") {
+            if (doPathUtil && entry.name == "org/jetbrains/kotlin/utils/PathUtil.class") {
               val cw = object : ClassWriter(ClassWriter.COMPUTE_MAXS or ClassWriter.COMPUTE_FRAMES) {
                 override fun getCommonSuperClass(type1: String, type2: String): String = "java/lang/Object"
               }
@@ -171,7 +175,43 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
               cw.toByteArray()
             } else {
               val cw = ClassWriter(0)
-              cr.accept(ClassRemapper(cw, remapper), 0)
+              val methodRewriteVisitor = object : ClassVisitor(Opcodes.ASM9, cw) {
+                override fun visitMethod(
+                  access: Int,
+                  name: String,
+                  descriptor: String,
+                  signature: String?,
+                  exceptions: Array<out String>?
+                ): MethodVisitor? {
+                  val base = super.visitMethod(access, name, descriptor, signature, exceptions) ?: return null
+                  return object : MethodVisitor(Opcodes.ASM9, base) {
+                    override fun visitMethodInsn(
+                      opcode: Int,
+                      owner: String,
+                      mName: String,
+                      mDesc: String,
+                      isInterface: Boolean
+                    ) {
+                      if (opcode == Opcodes.INVOKESTATIC &&
+                        owner == "java/nio/file/Files" &&
+                        mName == "readString" &&
+                        mDesc == "(Ljava/nio/file/Path;)Ljava/lang/String;"
+                      ) {
+                        super.visitMethodInsn(
+                          Opcodes.INVOKESTATIC,
+                          "com/example/artcompat/nio/FilesCompat",
+                          "readString",
+                          "(Ljava/nio/file/Path;)Ljava/lang/String;",
+                          false
+                        )
+                      } else {
+                        super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface)
+                      }
+                    }
+                  }
+                }
+              }
+              cr.accept(ClassRemapper(methodRewriteVisitor, remapper), 0)
               cw.toByteArray()
             }
           } else {
@@ -183,8 +223,10 @@ abstract class PatchKotlinCompilerTask : DefaultTask() {
         }
       }
     }
-    check(patchedPathUtil) {
-      "PatchKotlinCompilerTask failed to patch org/jetbrains/kotlin/utils/PathUtil.getResourcePathForClass(Ljava/lang/Class;)Ljava/io/File;"
+    if (doPathUtil) {
+      check(patchedPathUtil) {
+        "ArtPatchTask failed to patch org/jetbrains/kotlin/utils/PathUtil.getResourcePathForClass(Ljava/lang/Class;)Ljava/io/File;"
+      }
     }
   }
 }
@@ -207,11 +249,26 @@ val kotlinCompilerDepJars: Configuration by configurations.creating {
   isTransitive = true
 }
 
+val ecjRaw: Configuration by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
 val patchedKotlinCompilerJar = layout.buildDirectory.file("art_compat/kotlin-compiler-embeddable-art-2.4.21.jar")
-val patchKotlinCompilerForArt by tasks.registering(PatchKotlinCompilerTask::class) {
+val patchKotlinCompilerForArt by tasks.registering(ArtPatchTask::class) {
   inputJars.from(kotlinCompilerRaw)
-  mappingRulesVersion.set("v2-javax-processing-model-script-tools")
+  mappingRulesVersion.set("v3-ecj-sourceversion-filescompat")
+  applyPathUtilPatch.set(true)
   outputJar.set(patchedKotlinCompilerJar)
+}
+
+val patchedEcjJar = layout.buildDirectory.file("art_compat/ecj-art-3.33.0.jar")
+val patchEcjForArt by tasks.registering(ArtPatchTask::class) {
+  inputJars.from(ecjRaw)
+  mappingRulesVersion.set("v3-ecj-sourceversion-filescompat")
+  applyPathUtilPatch.set(false)
+  outputJar.set(patchedEcjJar)
 }
 
 abstract class VerifyArtCompatTask : DefaultTask() {
@@ -369,31 +426,36 @@ abstract class VerifyArtCompatTask : DefaultTask() {
 
 val artCompatReportFile = layout.buildDirectory.file("art_compat/verify-art-compat-report.txt")
 val verifyArtCompat by tasks.registering(VerifyArtCompatTask::class) {
-  dependsOn(patchKotlinCompilerForArt)
+  dependsOn(patchKotlinCompilerForArt, patchEcjForArt)
   jarsToScan.from(patchedKotlinCompilerJar)
+  jarsToScan.from(patchedEcjJar)
   jarsToScan.from(kotlinCompilerDepJars)
   val sdkDir = System.getenv("ANDROID_SDK_ROOT") ?: System.getenv("ANDROID_HOME") ?: "/opt/android/sdk"
   androidJarFile.from(file("$sdkDir/platforms/android-36/android.jar"))
+  // Explicit per-class documented exclusions (NO blanket prefix exclusions for unremapped jars!).
+  // Remapped classes are already rewritten to com.example.artcompat.* inside patchKotlinCompilerForArt / patchEcjForArt.
   excludedExact.set(
     listOf(
-      "java/beans/Introspector",        // shimmed -> com.example.artcompat.beans.Introspector
-      "java/lang/ClassValue",           // shimmed -> com.example.artcompat.lang.ClassValue
-      "java/lang/invoke/LambdaMetafactory" // invokedynamic bootstrap desugared by D8
+      "java/lang/invoke/LambdaMetafactory",   // invokedynamic bootstrap desugared by D8 (verified in ArtSim + E2E)
+      "java/lang/invoke/StringConcatFactory", // invokedynamic bootstrap desugared by D8 (r8-9.6.1.jar)
+      "java/lang/ProcessHandle",              // r8 internal fq2 tracing only (guarded by flag; tested in ArtSim D8/R8)
+      "java/lang/ProcessHandle\$Info",        // r8 internal fq2 tracing only (guarded by flag; tested in ArtSim D8/R8)
+      "java/lang/management/ManagementFactory", // r8 internal qz0.dumpHeap only (debug heap dump; tested in ArtSim D8/R8)
+      "java/lang/management/RuntimeMXBean",     // kotlin-daemon-embeddable only (out-of-process daemon; never invoked in-process)
+      "java/lang/management/ThreadMXBean",      // kotlin-daemon-embeddable only (out-of-process daemon profiling; never invoked in-process)
+      "javax/management/MBeanServer",           // r8 internal qz0.dumpHeap only (debug heap dump; tested in ArtSim D8/R8)
+      "javax/management/MBeanServerConnection", // r8 internal qz0.dumpHeap only (debug heap dump; tested in ArtSim D8/R8)
+      "javax/xml/stream/Location",            // r8 resourceshrinker rs3 only (resource shrinking disabled; tested in ArtSim D8/R8)
+      "javax/xml/stream/XMLInputFactory",     // r8 resourceshrinker rs3 only (resource shrinking disabled; tested in ArtSim D8/R8)
+      "javax/xml/stream/XMLStreamException",  // r8 resourceshrinker rs3 only (resource shrinking disabled; tested in ArtSim D8/R8)
+      "javax/xml/stream/XMLStreamReader",     // r8 resourceshrinker rs3 only (resource shrinking disabled; tested in ArtSim D8/R8)
+      "java/lang/instrument/ClassFileTransformer", // kotlinx-coroutines AgentPremain only (JVM agent; tested in ArtSim Kotlin)
+      "java/lang/instrument/Instrumentation"       // kotlinx-coroutines AgentPremain only (JVM agent; tested in ArtSim Kotlin)
     )
   )
   excludedPrefixes.set(
     listOf(
-      "java/lang/management/",          // remapped -> artcompat.management
-      "javax/management/",              // remapped -> artcompat.jmx
-      "javax/swing/",                   // remapped -> artcompat.swing
-      "java/awt/",                      // remapped -> artcompat.awt
-      "javax/xml/stream/",              // remapped -> artcompat.xml.stream
-      "javax/annotation/processing/",   // remapped -> artcompat.annotation.processing
-      "javax/lang/model/",              // remapped -> artcompat.lang.model
-      "javax/script/",                  // remapped -> artcompat.script
-      "javax/tools/",                   // remapped -> artcompat.tools
-      "java/rmi/",                      // kotlin-daemon-embeddable only (never invoked in-process)
-      "java/lang/instrument/"           // kotlinx-coroutines AgentPremain only (never loaded on ART)
+      "java/rmi/" // kotlin-daemon-embeddable only (out-of-process RMI daemon; never invoked in-process, verified in ArtSim Kotlin)
     )
   )
   reportFile.set(artCompatReportFile)
@@ -601,7 +663,8 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.android.apksig)
-  implementation(libs.ecj)
+  ecjRaw(libs.ecj)
+  implementation(files(patchedEcjJar.get().asFile) { builtBy(patchEcjForArt) })
   implementation(libs.android.r8)
   kotlinCompilerRaw(libs.kotlin.compiler.embeddable)
   kotlinCompilerPom("org.jetbrains.kotlin:kotlin-compiler-embeddable:${libs.versions.kotlin.get()}@pom")
@@ -614,6 +677,8 @@ dependencies {
   kotlinCompilerDepJars("org.jetbrains.kotlin:kotlin-stdlib:${libs.versions.kotlin.get()}")
   kotlinCompilerDepJars("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2")
   kotlinCompilerDepJars("org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.6.3")
+  kotlinCompilerDepJars(libs.android.r8)
+  kotlinCompilerDepJars(libs.android.apksig)
   implementation(files(patchedKotlinCompilerJar.get().asFile) { builtBy(patchKotlinCompilerForArt) })
   implementation("org.jetbrains.intellij.deps:trove4j:1.0.20200330")
   implementation("org.jetbrains.kotlin:kotlin-build-tools-api:${libs.versions.kotlin.get()}")

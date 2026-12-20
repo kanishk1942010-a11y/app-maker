@@ -347,6 +347,17 @@ object BuildPreflight {
         return issues
     }
 
+    fun checkBuilderOwnSource(info: DetectedProjectInfo): List<Issue> {
+        if (!info.isBuilderOwnSource) return emptyList()
+        return listOf(
+            Issue(
+                severity = Severity.BLOCK,
+                code = "BUILDER_SELF_SOURCE",
+                message = "Ye ZIP2APK Builder ka apna source hai, isko phone par build nahi kiya ja sakta. GitHub Actions ya Android Studio use karo."
+            )
+        )
+    }
+
     fun runAll(
         info: DetectedProjectInfo,
         versionSubstitutions: List<String>,
@@ -355,6 +366,7 @@ object BuildPreflight {
         unsupportedPlugins: List<String>,
         resolverSummary: String
     ): List<Issue> = buildList {
+        addAll(checkBuilderOwnSource(info))
         addAll(checkResolution(unsupportedPlugins, resolverSummary))
         addAll(checkUnbundledLibraries(missingKnownUnbundled))
         addAll(checkAnnotationProcessing(info))

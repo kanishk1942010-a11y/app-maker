@@ -263,6 +263,9 @@ class SecureZipProcessor(
                 "Corrupted ZIP archive: ${zipEx.message ?: "malformed entry"}",
                 zipEx
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            destinationDir.deleteRecursively()
+            throw ce
         } catch (t: Throwable) {
             destinationDir.deleteRecursively()
             val detail = if (t is OutOfMemoryError) {
@@ -312,6 +315,8 @@ class SecureZipProcessor(
             }
         } catch (sec: ZipSecurityException) {
             throw sec
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             val detail = if (t is OutOfMemoryError) {
                 val rt = Runtime.getRuntime()

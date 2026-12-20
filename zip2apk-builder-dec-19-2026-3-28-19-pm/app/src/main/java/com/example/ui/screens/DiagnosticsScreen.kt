@@ -23,6 +23,8 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Button
@@ -47,6 +49,7 @@ import com.example.R
 import com.example.model.ComponentStatus
 import com.example.model.ToolchainAssessment
 import com.example.model.ToolchainComponent
+import com.example.engine.build.ToolchainSmokeTestRunner
 import com.example.engine.build.formatBytes
 import com.example.engine.gradle.OnlineMavenFetcher
 import com.example.ui.theme.LocalSemanticColors
@@ -60,6 +63,10 @@ fun DiagnosticsScreen(
     onImportToolchainClick: () -> Unit,
     onlineCacheStats: OnlineMavenFetcher.CacheStats = OnlineMavenFetcher.CacheStats(0, 0L),
     onClearOnlineCacheClick: () -> Unit = {},
+    smokeTestReport: ToolchainSmokeTestRunner.SmokeTestReport? = null,
+    isRunningSmokeTest: Boolean = false,
+    onRunSmokeTestClick: () -> Unit = {},
+    onShareSmokeReportClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalSemanticColors.current
@@ -208,6 +215,121 @@ fun DiagnosticsScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.import_toolchain_pack))
+                    }
+                }
+
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Toolchain Smoke Test (ART Check)",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Compiles tiny temp Java + Kotlin files with ECJ & K2JVMCompiler, runs D8, and signs + verifies a dummy APK on this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = onRunSmokeTestClick,
+                            enabled = !isRunningSmokeTest,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("run_smoke_test_button")
+                        ) {
+                            if (isRunningSmokeTest) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.running_smoke_test))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.run_smoke_test))
+                            }
+                        }
+                        if (smokeTestReport != null) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            val overallColor = if (smokeTestReport.allPassed) semantic.success else MaterialTheme.colorScheme.error
+                            Text(
+                                text = "Result: ${if (smokeTestReport.allPassed) "PASS" else "FAIL"} (${smokeTestReport.totalElapsedMs} ms)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = overallColor
+                            )
+                            Text(
+                                text = "API ${smokeTestReport.deviceInfo.androidApi} • ABI ${smokeTestReport.deviceInfo.supportedAbis.firstOrNull() ?: "?"} • maxHeap ${smokeTestReport.deviceInfo.maxHeapMb} MB • largeHeap=${smokeTestReport.deviceInfo.largeHeapEnabled} • free ${smokeTestReport.deviceInfo.freeStorageMb} MB",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            smokeTestReport.steps.forEach { step ->
+                                val tint = if (step.passed) semantic.success else MaterialTheme.colorScheme.error
+                                val badge = if (step.passed) "PASS" else "FAIL"
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Icon(
+                                        imageVector = if (step.passed) Icons.Filled.CheckCircle else Icons.Filled.Error,
+                                        contentDescription = badge,
+                                        tint = tint,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(16.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "[$badge] ${step.name} (${step.elapsedMs} ms)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tint
+                                        )
+                                        Text(
+                                            text = step.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (!step.firstError.isNullOrBlank()) {
+                                            Text(
+                                                text = step.firstError.lineSequence().firstOrNull().orEmpty(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onShareSmokeReportClick,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("share_smoke_report_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.share_smoke_report))
+                            }
+                        }
                     }
                 }
 
