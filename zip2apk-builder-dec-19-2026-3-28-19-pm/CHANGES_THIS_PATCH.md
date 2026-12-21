@@ -1,12 +1,5 @@
 # Patch Notes — ZIP2APK Builder
 
-## Repo cleanup (packaging only, no source code changed)
-- Removed 9 stale duplicate archives from the project root (about 80 MB): `checkpoint_step1.zip` ... `checkpoint_step8.zip` and the incomplete `ZIP2APK-Builder-updated.zip` (it lacked the 16 toolchain packs, sample zip and test resources).
-- No duplicate folders were found (no `X/X` or doubled package paths) and no file appears twice across the 16 `toolchain_pack_*.zip` archives.
-- Kept on purpose: `ic_launcher.xml` and `ic_launcher_round.xml` (identical content, but the manifest references both via `android:icon` and `android:roundIcon`).
-- Kept on purpose: `sample-kotlin-app.zip` and `app/src/test/resources/*.zip` (used by `Stage8To11EndToEndRobolectricTest`).
-- `gradlew` is now stored with the executable bit set.
-
 Honest scope note: All checks below were executed on JVM 21 / Robolectric SDK 36 (`ArtSimClassLoader` and real Gradle tasks). **Nothing has been verified on a real Android phone (no emulator or ADB in this build container).**
 
 ## Changes in this overhaul (Steps 1–8)
