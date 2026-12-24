@@ -931,7 +931,15 @@ class InProcessAndroidCompiler {
         currentCoroutineContext().ensureActive()
 
         val dexDebugDir = File(compileRoot, "dex_debug").apply { mkdirs() }
-        val sharedDepPaths: List<Path> = dependencyBundle.classpathJars.map { it.toPath() }
+        val dupScan = com.example.engine.gradle.DuplicateClassScanner.scanAndFilter(dependencyBundle.classpathJars)
+        dupScan.exclusionReasons.forEach { reason -> onLogLine("[deps-dedupe] $reason") }
+        if (dupScan.hasConflicts) {
+            val report = com.example.engine.gradle.DuplicateClassScanner.formatConflictReport(dupScan)
+            val dupLog = saveLogFile(logsDir, "duplicate_classes.txt", report, savedLogFiles)
+            onLogLine("[d8-preflight-ERROR] $report (full log: ${dupLog.name})")
+            return failure(BuildStage.DEX_GENERATION, "$report (full log: ${dupLog.name})", savedLogFiles)
+        }
+        val sharedDepPaths: List<Path> = dupScan.filteredJars.map { it.toPath() }
         val debugProgramPaths: List<Path> = (
             baseCompiledClasses.map { it.toPath() } +
                 debugBuildConfigClasses.ifEmpty {

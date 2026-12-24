@@ -147,18 +147,26 @@ class OfflineDependencyResolver {
             }
             val reqMajor = majorVersionOf(requestedSpec.version)
             val bunMajor = majorVersionOf(bundledVersion)
+            val cmp = compareVersionsAsc(bundledVersion, requestedSpec.version)
             val isBom = artifact.endsWith("-bom") || (reqMajor != null && reqMajor >= 2000) || (bunMajor != null && bunMajor >= 2000)
             if (isBom) {
-                return true to "bundled AndroidX BOM $bundledVersion replaces ${requestedSpec.version}"
+                return if (cmp >= 0) {
+                    true to "bundled AndroidX BOM $bundledVersion replaces ${requestedSpec.version}"
+                } else {
+                    false to "refused BOM downgrade from ${requestedSpec.version} to bundled $bundledVersion"
+                }
             }
-            return if (reqMajor != null && bunMajor != null && reqMajor == bunMajor) {
-                true to "compatible bundled AndroidX major $bunMajor ($bundledVersion replaces ${requestedSpec.version})"
+            if (reqMajor == null || bunMajor == null || reqMajor != bunMajor) {
+                return false to "incompatible major version (requested ${requestedSpec.version}, bundled $bundledVersion)"
+            }
+            return if (cmp >= 0) {
+                true to "compatible bundled AndroidX major $bunMajor upgrade ($bundledVersion replaces ${requestedSpec.version})"
             } else {
-                false to "incompatible major version (requested ${requestedSpec.version}, bundled $bundledVersion)"
+                false to "refused downgrade from ${requestedSpec.version} to bundled $bundledVersion"
             }
         }
 
-        private fun compareVersionsAsc(v1: String, v2: String): Int {
+        internal fun compareVersionsAsc(v1: String, v2: String): Int {
             val p1 = v1.split('.', '-', '_')
             val p2 = v2.split('.', '-', '_')
             val max = maxOf(p1.size, p2.size)
@@ -171,6 +179,11 @@ class OfflineDependencyResolver {
                 if (cmp != 0) return cmp
             }
             return 0
+        }
+
+        internal fun isListenableFuture1Coord(group: String, artifact: String, version: String?): Boolean {
+            if (group != "com.google.guava" || artifact != "listenablefuture") return false
+            return version == null || version.startsWith("1.")
         }
     }
 
@@ -201,16 +214,19 @@ class OfflineDependencyResolver {
             )
         }
 
-        val resolved = linkedSetOf<String>()
-        val resolvedGa = mutableSetOf<String>()
+        val resolvedByGa = linkedMapOf<String, String>()
         val missing = linkedSetOf<String>()
+        val missingByGa = linkedMapOf<String, String>()
         val substitutions = linkedSetOf<String>()
         val substitutionReasons = linkedSetOf<String>()
         val ignored = linkedSetOf<String>()
         val visited = mutableSetOf<String>()
+        val highestRequestedByGa = mutableMapOf<String, ParsedVersionSpec>()
+        val strictPinnedGa = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
         val familyLockedVersions = mutableMapOf<String, String>()
         val effectiveMinSdk = projectInfo.minSdk ?: 24
+        var hasGuava = false
 
         projectInfo.agpVersion?.let { agpVer ->
             queue.add("com.android.tools.build:gradle:$agpVer")
@@ -224,11 +240,17 @@ class OfflineDependencyResolver {
             } else {
                 queue.add(dep)
                 val p = dep.split(":")
+                if (p.size >= 2 && p[0] == "com.google.guava" && p[1] == "guava") {
+                    hasGuava = true
+                }
                 if (p.size >= 3) {
                     val spec = parseVersionSpec(p[2])
                     val fk = familyKeyOf(p[0], p[1])
                     if (spec != null && fk != null && !p[0].startsWith("androidx.")) {
                         familyLockedVersions.putIfAbsent(fk, spec.version)
+                    }
+                    if (spec != null && spec.isStrict) {
+                        strictPinnedGa.add("${p[0]}:${p[1]}")
                     }
                 }
             }
@@ -246,18 +268,43 @@ class OfflineDependencyResolver {
             if (parts.size < 2) continue
             val group = parts[0]
             val artifact = parts[1]
-            if ("$group:$artifact" in resolvedGa) continue
-
+            val ga = "$group:$artifact"
             val rawSpec = if (parts.size >= 3) parseVersionSpec(parts[2]) else null
+            if (group == "com.google.guava" && artifact == "guava") {
+                hasGuava = true
+            }
+            if (hasGuava && isListenableFuture1Coord(group, artifact, rawSpec?.version)) {
+                ignored.add("$coord (excluded: com.google.guava:guava already provides ListenableFuture)")
+                resolvedByGa.remove("com.google.guava:listenablefuture")
+                missingByGa.remove("com.google.guava:listenablefuture")
+                continue
+            }
             val familyKey = familyKeyOf(group, artifact)
             val lockedFamilyVer = familyKey?.let { familyLockedVersions[it] }
+            if (rawSpec != null && lockedFamilyVer == null) {
+                val prev = highestRequestedByGa[ga]
+                if (rawSpec.isStrict) {
+                    strictPinnedGa.add(ga)
+                    highestRequestedByGa[ga] = rawSpec
+                } else if (ga !in strictPinnedGa && (prev == null || compareVersionsAsc(rawSpec.version, prev.version) > 0)) {
+                    highestRequestedByGa[ga] = rawSpec
+                }
+            }
+            val existingVer = resolvedByGa[ga]
             val effectiveSpec = when {
                 lockedFamilyVer != null -> ParsedVersionSpec(
                     raw = rawSpec?.raw ?: lockedFamilyVer,
                     version = lockedFamilyVer,
                     isStrict = rawSpec?.isStrict == true || !group.startsWith("androidx.")
                 )
-                else -> rawSpec
+                else -> highestRequestedByGa[ga] ?: rawSpec
+            }
+            if (existingVer != null) {
+                val shouldUpgrade = effectiveSpec != null &&
+                    lockedFamilyVer == null &&
+                    compareVersionsAsc(effectiveSpec.version, existingVer) > 0
+                if (!shouldUpgrade) continue
+                ignored.add("$ga:$existingVer (replaced by higher version ${effectiveSpec.version} via Gradle conflict resolution)")
             }
 
             val exactDir = if (effectiveSpec != null) {
@@ -290,8 +337,8 @@ class OfflineDependencyResolver {
                     familyLockedVersions.putIfAbsent(familyKey, ver)
                 }
                 val status = inspectArtifactDir(versionDir)
-                resolved.add("$group:$artifact:$ver")
-                resolvedGa.add("$group:$artifact")
+                resolvedByGa[ga] = ver
+                missingByGa.remove(ga)
                 val transDeps = status.moduleFile?.let { parseModuleAndroidDependencies(it) }.orEmpty()
                     .ifEmpty { status.pomFile?.let { parsePomCompileRuntimeDeps(it, group, ver) }.orEmpty() }
                 transDeps.forEach { trans ->
@@ -303,9 +350,14 @@ class OfflineDependencyResolver {
                     parts.size == 2 -> "$coord (version unspecified / not cached)"
                     else -> coord
                 }
-                missing.add(missingCoord)
+                if (existingVer != null) {
+                    resolvedByGa.remove(ga)
+                }
+                missingByGa[ga] = missingCoord
             }
         }
+        val resolved = resolvedByGa.entries.map { "${it.key}:${it.value}" }.toCollection(linkedSetOf())
+        missing.addAll(missingByGa.values)
 
         val unbundledHints = findUnbundledLibraryHints(missing)
         val isResolved = missing.isEmpty()
@@ -669,13 +721,34 @@ class OfflineDependencyResolver {
             }
         }
 
-        val resolved = linkedSetOf<String>()
-        val resolvedGa = mutableSetOf<String>()
-        val missing = linkedSetOf<String>()
+        data class ResolvedArtifactAssets(
+            val version: String,
+            val jars: List<File>,
+            val aarResource: AarPackageResource?,
+            val assetsDir: File?,
+            val jniDir: File?,
+            val proguardFile: File?,
+            val manifestFile: File?
+        )
+
+        val resolvedAssetsByGa = linkedMapOf<String, ResolvedArtifactAssets>()
+        val missingByGa = linkedMapOf<String, String>()
+        val highestRequestedByGa = mutableMapOf<String, ParsedVersionSpec>()
+        val strictPinnedGa = mutableSetOf<String>()
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
+        var hasGuava = false
         initialDeps.forEach { coord ->
             val parts = coord.split(":")
+            if (parts.size >= 2 && parts[0] == "com.google.guava" && parts[1] == "guava") {
+                hasGuava = true
+            }
+            if (parts.size >= 3) {
+                val spec = parseVersionSpec(parts[2])
+                if (spec != null && spec.isStrict) {
+                    strictPinnedGa.add("${parts[0]}:${parts[1]}")
+                }
+            }
             val normalized = if (parts.size == 2 && "${parts[0]}:${parts[1]}" in bomVersions) {
                 "${parts[0]}:${parts[1]}:${bomVersions["${parts[0]}:${parts[1]}"]}"
             } else {
@@ -695,18 +768,51 @@ class OfflineDependencyResolver {
             if (parts.size < 2) continue
             val group = parts[0]
             val artifact = parts[1]
-            if ("$group:$artifact" in resolvedGa) continue
-
+            val ga = "$group:$artifact"
             val rawSpec = if (parts.size >= 3) parseVersionSpec(parts[2]) else null
+            if (group == "com.google.guava" && artifact == "guava") {
+                hasGuava = true
+                resolvedAssetsByGa.remove("com.google.guava:listenablefuture")?.let { old ->
+                    if (old.version.startsWith("1.")) {
+                        ignoredDependencies.add("com.google.guava:listenablefuture:${old.version} (excluded: com.google.guava:guava already provides ListenableFuture)")
+                    } else {
+                        resolvedAssetsByGa["com.google.guava:listenablefuture"] = old
+                    }
+                }
+            }
+            if (hasGuava && isListenableFuture1Coord(group, artifact, rawSpec?.version)) {
+                ignoredDependencies.add("$coord (excluded: com.google.guava:guava already provides ListenableFuture)")
+                resolvedAssetsByGa.remove("com.google.guava:listenablefuture")
+                missingByGa.remove("com.google.guava:listenablefuture")
+                continue
+            }
+
             val familyKey = familyKeyOf(group, artifact)
             val lockedFamilyVer = familyKey?.let { familyLockedVersions[it] }
+            if (rawSpec != null && lockedFamilyVer == null) {
+                val prev = highestRequestedByGa[ga]
+                if (rawSpec.isStrict) {
+                    strictPinnedGa.add(ga)
+                    highestRequestedByGa[ga] = rawSpec
+                } else if (ga !in strictPinnedGa && (prev == null || compareVersionsAsc(rawSpec.version, prev.version) > 0)) {
+                    highestRequestedByGa[ga] = rawSpec
+                }
+            }
+            val existing = resolvedAssetsByGa[ga]
             val effectiveSpec = when {
                 lockedFamilyVer != null -> ParsedVersionSpec(
                     raw = rawSpec?.raw ?: lockedFamilyVer,
                     version = lockedFamilyVer,
                     isStrict = rawSpec?.isStrict == true || !group.startsWith("androidx.")
                 )
-                else -> rawSpec
+                else -> highestRequestedByGa[ga] ?: rawSpec
+            }
+            if (existing != null) {
+                val shouldUpgrade = effectiveSpec != null &&
+                    lockedFamilyVer == null &&
+                    compareVersionsAsc(effectiveSpec.version, existing.version) > 0
+                if (!shouldUpgrade) continue
+                ignoredDependencies.add("$ga:${existing.version} (replaced by higher version ${effectiveSpec.version} via Gradle conflict resolution)")
             }
 
             val exactDir = if (effectiveSpec != null) {
@@ -737,7 +843,10 @@ class OfflineDependencyResolver {
             }
 
             if (versionDir == null) {
-                missing.add(if (effectiveSpec != null) "$group:$artifact:${effectiveSpec.version}" else coord)
+                if (existing != null) {
+                    resolvedAssetsByGa.remove(ga)
+                }
+                missingByGa[ga] = if (effectiveSpec != null) "$group:$artifact:${effectiveSpec.version}" else coord
                 continue
             }
 
@@ -751,21 +860,28 @@ class OfflineDependencyResolver {
             val jarFile = files.firstOrNull { it.extension == "jar" && !it.name.endsWith("-sources.jar") && !it.name.endsWith("-javadoc.jar") }
             val aarFile = files.firstOrNull { it.extension == "aar" }
 
+            val artifactJars = mutableListOf<File>()
+            var artifactRes: AarPackageResource? = null
+            var artifactAssets: File? = null
+            var artifactJni: File? = null
+            var artifactProguard: File? = null
+            var artifactManifest: File? = null
+
             var handledBinary = false
             if (jarFile != null) {
-                classpathJars.add(jarFile)
+                artifactJars.add(jarFile)
                 handledBinary = true
             }
             if (aarFile != null) {
                 val safeDirName = "${group}_${artifact}_$ver".replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val extracted = extractAarToDir(aarFile, File(aarExtractDir, safeDirName))
                 if (extracted != null) {
-                    classpathJars.addAll(extracted.jars)
-                    extracted.resource?.let { aarResources.add(it) }
-                    extracted.assetsDir?.let { aarAssetDirs.add(it) }
-                    extracted.jniDir?.let { aarJniDirs.add(it) }
-                    extracted.proguardFile?.let { aarProguardFiles.add(it) }
-                    extracted.manifestFile?.let { aarManifestFiles.add(it) }
+                    artifactJars.addAll(extracted.jars)
+                    artifactRes = extracted.resource
+                    artifactAssets = extracted.assetsDir
+                    artifactJni = extracted.jniDir
+                    artifactProguard = extracted.proguardFile
+                    artifactManifest = extracted.manifestFile
                     handledBinary = true
                 }
             }
@@ -779,8 +895,16 @@ class OfflineDependencyResolver {
             }
 
             if (handledBinary) {
-                resolved.add("$group:$artifact:$ver")
-                resolvedGa.add("$group:$artifact")
+                resolvedAssetsByGa[ga] = ResolvedArtifactAssets(
+                    version = ver,
+                    jars = artifactJars,
+                    aarResource = artifactRes,
+                    assetsDir = artifactAssets,
+                    jniDir = artifactJni,
+                    proguardFile = artifactProguard,
+                    manifestFile = artifactManifest
+                )
+                missingByGa.remove(ga)
                 val transDeps = if (moduleDeps.isNotEmpty()) {
                     moduleDeps
                 } else {
@@ -796,10 +920,26 @@ class OfflineDependencyResolver {
                     if (finalCoord !in visited) queue.add(finalCoord)
                 }
             } else {
-                missing.add(coord)
+                missingByGa[ga] = coord
             }
         }
 
+        val resolved = linkedSetOf<String>()
+        resolvedAssetsByGa.forEach { (ga, assets) ->
+            resolved.add("$ga:${assets.version}")
+            classpathJars.addAll(assets.jars)
+            assets.aarResource?.let { aarResources.add(it) }
+            assets.assetsDir?.let { aarAssetDirs.add(it) }
+            assets.jniDir?.let { aarJniDirs.add(it) }
+            assets.proguardFile?.let { aarProguardFiles.add(it) }
+            assets.manifestFile?.let { aarManifestFiles.add(it) }
+        }
+
+        val dupScan = DuplicateClassScanner.scanAndFilter(classpathJars.toList())
+        ignoredDependencies.addAll(dupScan.exclusionReasons)
+        val filteredClasspath = dupScan.filteredJars
+
+        val missing = missingByGa.values.toCollection(linkedSetOf())
         val unbundledHints = findUnbundledLibraryHints(missing)
         val ok = missing.isEmpty()
         val subNote = if (substitutions.isNotEmpty()) {
@@ -809,7 +949,7 @@ class OfflineDependencyResolver {
             " Unbundled: ${unbundledHints.take(5).joinToString(", ")}."
         } else ""
         val summary = if (ok) {
-            "Resolved ${resolved.size} offline artifact(s), ${classpathJars.size} JAR(s), ${aarResources.size} AAR resource package(s)$subNote."
+            "Resolved ${resolved.size} offline artifact(s), ${filteredClasspath.size} JAR(s), ${aarResources.size} AAR resource package(s)$subNote."
         } else {
             val preview = missing.take(10).joinToString(", ")
             val more = if (missing.size > 10) " (+${missing.size - 10} more)" else ""
@@ -821,7 +961,7 @@ class OfflineDependencyResolver {
             resolvedCoordinates = resolved.toList(),
             missingCoordinates = missing.toList(),
             unsupportedPlugins = emptyList(),
-            classpathJars = classpathJars.toList(),
+            classpathJars = filteredClasspath,
             aarResources = aarResources,
             aarAssetDirs = aarAssetDirs,
             aarJniDirs = aarJniDirs,

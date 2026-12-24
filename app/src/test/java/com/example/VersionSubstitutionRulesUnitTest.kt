@@ -131,19 +131,21 @@ class VersionSubstitutionRulesUnitTest {
     }
 
     @Test
-    fun `strict pinned androidx version is refused while compatible non-strict androidx is substituted with reason`() {
+    fun `strict pinned androidx version is refused and silent downgrade is refused while compatible upgrade is allowed`() {
         val tempDir = Files.createTempDirectory("zip2apk_strict_androidx").toFile()
         try {
             val repo = File(tempDir, "m2").apply { mkdirs() }
             val aarOut = File(tempDir, "aars").apply { mkdirs() }
             writeFakeJarArtifact(repo, "androidx.core", "core", "1.13.1")
             writeFakeJarArtifact(repo, "androidx.compose.runtime", "runtime", "1.7.2")
+            writeFakeJarArtifact(repo, "androidx.appcompat", "appcompat", "1.6.1")
 
             val info = projectWithDeps(
                 tempDir,
                 listOf(
                     "androidx.core:core:[1.15.0]",
-                    "androidx.compose.runtime:runtime:1.9.0"
+                    "androidx.compose.runtime:runtime:1.5.0",
+                    "androidx.appcompat:appcompat:1.7.0"
                 )
             )
             val bundle = OfflineDependencyResolver().resolveForInProcessBuild(
@@ -157,10 +159,14 @@ class VersionSubstitutionRulesUnitTest {
             assertTrue(bundle.missingCoordinates.contains("androidx.core:core:1.15.0"))
             assertTrue(bundle.substitutionReasons.any { it.contains("androidx.core:core") && it.contains("strict/pinned") })
 
-            // Compatible non-strict AndroidX major 1 may substitute with logged reason
+            // Downgrade (requested 1.7.0, bundled 1.6.1) must be refused
+            assertTrue(bundle.missingCoordinates.contains("androidx.appcompat:appcompat:1.7.0"))
+            assertTrue(bundle.substitutionReasons.any { it.contains("androidx.appcompat:appcompat") && it.contains("refused downgrade") })
+
+            // Compatible non-strict AndroidX upgrade (requested 1.5.0, bundled 1.7.2) may substitute with logged reason
             assertTrue(bundle.resolvedCoordinates.contains("androidx.compose.runtime:runtime:1.7.2"))
-            assertTrue(bundle.versionSubstitutions.any { it.contains("androidx.compose.runtime:runtime: requested 1.9.0 -> using bundled 1.7.2") })
-            assertTrue(bundle.substitutionReasons.any { it.contains("androidx.compose.runtime:runtime") && it.contains("compatible bundled AndroidX major 1") })
+            assertTrue(bundle.versionSubstitutions.any { it.contains("androidx.compose.runtime:runtime: requested 1.5.0 -> using bundled 1.7.2") })
+            assertTrue(bundle.substitutionReasons.any { it.contains("androidx.compose.runtime:runtime") && it.contains("compatible bundled AndroidX major 1 upgrade") })
         } finally {
             tempDir.deleteRecursively()
         }

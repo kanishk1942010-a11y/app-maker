@@ -57,7 +57,7 @@ class SecureZipProcessor(
     }
 
     fun queryUriMetadata(contentResolver: ContentResolver, uri: Uri): SelectedZipInfo {
-        var displayName = "project.zip"
+        var displayName = "selected_file"
         var sizeBytes = -1L
 
         contentResolver.query(
@@ -111,6 +111,45 @@ class SecureZipProcessor(
                 onBytesRead = onBytesRead
             )
         }
+    }
+
+    /** Copies any input file stream (HTML, Kotlin, Java, PDF, image, media, APK, AAB, ZIP, or arbitrary file) with size cap and SHA-256. */
+    fun copyRawFromUri(
+        contentResolver: ContentResolver,
+        uri: Uri,
+        destFile: File,
+        expectedTotalBytes: Long?,
+        onBytesRead: (bytesRead: Long, totalBytes: Long?) -> Unit = { _, _ -> }
+    ): Pair<Long, String> {
+        val input = contentResolver.openInputStream(uri)
+            ?: throw ZipSecurityException.InvalidArchive("Unable to open selected file stream.")
+        destFile.parentFile?.mkdirs()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(BUFFER_SIZE)
+        var totalRead = 0L
+        input.use { stream ->
+            FileOutputStream(destFile).use { out ->
+                val buffered = BufferedInputStream(stream, BUFFER_SIZE)
+                while (true) {
+                    val read = buffered.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                    out.write(buffer, 0, read)
+                    totalRead += read
+                    if (totalRead > maxTotalUncompressedBytes) {
+                        throw ZipSecurityException.QuotaExceeded(
+                            "Selected file exceeds maximum allowed size (${maxTotalUncompressedBytes / (1024 * 1024)} MB)."
+                        )
+                    }
+                    onBytesRead(totalRead, expectedTotalBytes)
+                }
+            }
+        }
+        if (totalRead == 0L) {
+            destFile.delete()
+            throw ZipSecurityException.InvalidArchive("The selected file is empty.")
+        }
+        return totalRead to digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun copyAndValidateStream(
@@ -292,7 +331,7 @@ class SecureZipProcessor(
         )
     }
 
-    private fun verifyArchiveIntegrity(archiveFile: File): Int {
+    internal fun verifyArchiveIntegrity(archiveFile: File): Int {
         var count = 0
         val discard = ByteArray(BUFFER_SIZE)
         try {

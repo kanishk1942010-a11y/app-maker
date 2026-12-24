@@ -38,7 +38,12 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Difference
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
@@ -113,10 +118,23 @@ fun HomeScreen(
     onRetryBuildWithInternetClick: () -> Unit = {},
     onCancelInternetPromptClick: () -> Unit = {},
     onCancelBuildClick: () -> Unit = {},
+    onOpenSettingsClick: () -> Unit = {},
+    onOpenHistoryClick: () -> Unit = {},
+    onOpenStudioClick: () -> Unit = {},
+    onUpdateUniversalConfig: ((com.example.model.UniversalAppConfig) -> com.example.model.UniversalAppConfig) -> Unit = {},
+    onPickCustomIconClick: () -> Unit = {},
+    onClearCustomIconClick: () -> Unit = {},
+    onStartAutoRepair: (Boolean) -> Unit = {},
+    onExportFixedZipClick: () -> Unit = {},
+    onCopyFullLogClick: (String) -> Unit = {},
+    onBuildRecoveryApkClick: () -> Unit = {},
+    onQuickDownloadClick: (com.example.model.BuildArtifact) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var dismissInternetDialog by remember { mutableStateOf(false) }
+    var showRepairDialog by remember { mutableStateOf(false) }
+    var showDiffDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.pipeline.statusState) {
         if (uiState.pipeline.statusState is BuildStatusState.NeedsInternet) {
@@ -152,7 +170,10 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 HeaderSection(
-                    onOpenDiagnosticsClick = onOpenDiagnosticsClick
+                    onOpenDiagnosticsClick = onOpenDiagnosticsClick,
+                    onOpenSettingsClick = onOpenSettingsClick,
+                    onOpenHistoryClick = onOpenHistoryClick,
+                    onOpenStudioClick = onOpenStudioClick
                 )
 
                 ZipSelectionCard(
@@ -161,6 +182,18 @@ fun HomeScreen(
                     onSelectZipClick = onSelectZipClick,
                     onClearZipClick = onClearZipClick
                 )
+
+                val detectedSummary = uiState.detectedSummary
+                if (detectedSummary != null) {
+                    UniversalConfigCard(
+                        detectedSummary = detectedSummary,
+                        config = uiState.buildOptions.universalAppConfig,
+                        enabled = !uiState.isBuilding,
+                        onUpdateConfig = onUpdateUniversalConfig,
+                        onPickCustomIconClick = onPickCustomIconClick,
+                        onClearCustomIconClick = onClearCustomIconClick
+                    )
+                }
 
                 BuildOptionsCard(
                     options = uiState.buildOptions,
@@ -227,15 +260,25 @@ fun HomeScreen(
                     statusState = uiState.pipeline.statusState,
                     detectedProject = uiState.pipeline.detectedProject,
                     logs = uiState.pipeline.logs,
+                    isAutoRepairing = uiState.isAutoRepairing,
+                    autoRepairStatus = uiState.autoRepairStatus,
+                    lastRepairResult = uiState.lastRepairResult,
                     onOpenDiagnosticsClick = onOpenDiagnosticsClick,
                     onOpenInternetSettingsClick = onOpenInternetSettingsClick,
                     onRetryBuildWithInternetClick = onRetryBuildWithInternetClick,
-                    onCancelInternetPromptClick = onCancelInternetPromptClick
+                    onCancelInternetPromptClick = onCancelInternetPromptClick,
+                    onCopyFullLogClick = onCopyFullLogClick,
+                    onOpenRepairDialog = { showRepairDialog = true },
+                    onOpenDiffDialog = { showDiffDialog = true },
+                    onExportFixedZipClick = onExportFixedZipClick,
+                    canBuildRecoveryApk = uiState.selectedZip != null && !uiState.isBuilding,
+                    onBuildRecoveryApkClick = onBuildRecoveryApkClick
                 )
 
                 ResultSummarySection(
                     statusState = uiState.pipeline.statusState,
-                    onOpenResultClick = onOpenResultClick
+                    onOpenResultClick = onOpenResultClick,
+                    onQuickDownloadClick = onQuickDownloadClick
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -264,78 +307,155 @@ fun HomeScreen(
             onDismissToCard = { dismissInternetDialog = true }
         )
     }
+
+    if (showRepairDialog) {
+        AutoRepairPermissionDialog(
+            hasApiKey = uiState.maskedApiKey != null,
+            onRuleBasedOnly = {
+                showRepairDialog = false
+                onStartAutoRepair(false)
+            },
+            onAllowGeminiAi = {
+                showRepairDialog = false
+                onStartAutoRepair(true)
+            },
+            onOpenSettings = {
+                showRepairDialog = false
+                onOpenSettingsClick()
+            },
+            onDismiss = { showRepairDialog = false }
+        )
+    }
+
+    val diffResult = uiState.lastRepairResult
+    if (showDiffDialog && diffResult != null) {
+        RepairDiffDialog(
+            result = diffResult,
+            onExportFixedZip = {
+                showDiffDialog = false
+                onExportFixedZipClick()
+            },
+            onDismiss = { showDiffDialog = false }
+        )
+    }
 }
 
 @Composable
 private fun HeaderSection(
-    onOpenDiagnosticsClick: () -> Unit
+    onOpenDiagnosticsClick: () -> Unit,
+    onOpenSettingsClick: () -> Unit,
+    onOpenHistoryClick: () -> Unit,
+    onOpenStudioClick: () -> Unit
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_zip2apk_logo_1797221947200),
-                contentDescription = stringResource(R.string.cd_app_logo),
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(14.dp))
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.img_zip2apk_logo_1797221947200),
+                    contentDescription = stringResource(R.string.cd_app_logo),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                )
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = stringResource(R.string.app_subtitle),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.app_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Security,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.offline_badge),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.offline_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
 
-            IconButton(
-                onClick = onOpenDiagnosticsClick,
-                modifier = Modifier.testTag("diagnostics_button")
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Memory,
-                    contentDescription = stringResource(R.string.cd_diagnostics_button),
-                    tint = MaterialTheme.colorScheme.secondary
-                )
+                IconButton(
+                    onClick = onOpenStudioClick,
+                    modifier = Modifier.testTag("studio_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Code,
+                        contentDescription = stringResource(R.string.cd_studio_button),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                IconButton(
+                    onClick = onOpenHistoryClick,
+                    modifier = Modifier.testTag("history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.History,
+                        contentDescription = stringResource(R.string.cd_history_button),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                IconButton(
+                    onClick = onOpenSettingsClick,
+                    modifier = Modifier.testTag("settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = stringResource(R.string.cd_settings_button),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                IconButton(
+                    onClick = onOpenDiagnosticsClick,
+                    modifier = Modifier.testTag("diagnostics_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Memory,
+                        contentDescription = stringResource(R.string.cd_diagnostics_button),
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
             }
         }
     }
@@ -559,6 +679,15 @@ private fun BuildOptionsCard(
                     enabled = enabled && options.buildDebugApk,
                     label = { Text(stringResource(R.string.option_debug_r8_shrink)) },
                     modifier = Modifier.testTag("option_debug_r8_shrink")
+                )
+                FilterChip(
+                    selected = options.autoFallbackApkOnError,
+                    onClick = {
+                        onUpdateBuildOptions { it.copy(autoFallbackApkOnError = !it.autoFallbackApkOnError) }
+                    },
+                    enabled = enabled,
+                    label = { Text(stringResource(R.string.option_auto_fallback_apk)) },
+                    modifier = Modifier.testTag("option_auto_fallback_apk")
                 )
             }
             Text(
@@ -958,10 +1087,19 @@ private fun BuildStatusSection(
     statusState: BuildStatusState,
     detectedProject: DetectedProjectInfo?,
     logs: List<String>,
+    isAutoRepairing: Boolean = false,
+    autoRepairStatus: String = "",
+    lastRepairResult: com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult? = null,
     onOpenDiagnosticsClick: () -> Unit,
     onOpenInternetSettingsClick: () -> Unit = {},
     onRetryBuildWithInternetClick: () -> Unit = {},
-    onCancelInternetPromptClick: () -> Unit = {}
+    onCancelInternetPromptClick: () -> Unit = {},
+    onCopyFullLogClick: (String) -> Unit = {},
+    onOpenRepairDialog: () -> Unit = {},
+    onOpenDiffDialog: () -> Unit = {},
+    onExportFixedZipClick: () -> Unit = {},
+    canBuildRecoveryApk: Boolean = false,
+    onBuildRecoveryApkClick: () -> Unit = {}
 ) {
     val semantic = LocalSemanticColors.current
     var showLogs by remember { mutableStateOf(false) }
@@ -1083,6 +1221,24 @@ private fun BuildStatusSection(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Inspect Local Toolchain & Install Guide")
                     }
+                    if (canBuildRecoveryApk) {
+                        Button(
+                            onClick = onBuildRecoveryApkClick,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("build_recovery_apk_blocked_button"),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.build_recovery_apk_button))
+                        }
+                    }
                 }
                 is BuildStatusState.NeedsInternet -> {
                     Text(
@@ -1196,6 +1352,24 @@ private fun BuildStatusSection(
                             )
                         }
                     }
+                    if (canBuildRecoveryApk) {
+                        OutlinedButton(
+                            onClick = onBuildRecoveryApkClick,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("build_recovery_apk_offline_button"),
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoFixHigh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.build_recovery_apk_button))
+                        }
+                    }
                     TextButton(
                         onClick = onCancelInternetPromptClick,
                         modifier = Modifier
@@ -1207,11 +1381,50 @@ private fun BuildStatusSection(
                     }
                 }
                 is BuildStatusState.Failed -> {
+                    val hindi = remember(statusState.stage, statusState.headline, statusState.errorMessage) {
+                        if (statusState.reasonHindi.isNotBlank() && statusState.nextStepHindi.isNotBlank()) {
+                            com.example.engine.build.HindiErrorFormatter.HindiErrorExplanation(
+                                statusState.reasonHindi,
+                                statusState.nextStepHindi
+                            )
+                        } else {
+                            com.example.engine.build.HindiErrorFormatter.explain(
+                                statusState.stage,
+                                statusState.headline,
+                                statusState.errorMessage
+                            )
+                        }
+                    }
                     Text(
                         text = statusState.headline,
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.error
                     )
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                        modifier = Modifier.testTag("hindi_error_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "${stringResource(R.string.hindi_reason_label)} ${hindi.reasonHindi}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "${stringResource(R.string.hindi_next_step_label)} ${hindi.nextStepHindi}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
                     Surface(
                         shape = MaterialTheme.shapes.small,
                         color = semantic.terminalSurface,
@@ -1225,6 +1438,114 @@ private fun BuildStatusSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(10.dp)
+                        )
+                    }
+                    if (isAutoRepairing) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = autoRepairStatus.ifBlank { "Running auto-repair…" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val combinedLog = statusState.fullLogText.ifBlank {
+                                    logs.joinToString("\n").ifBlank { statusState.errorMessage }
+                                }
+                                onCopyFullLogClick(combinedLog)
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("copy_full_log_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.copy_full_log))
+                        }
+                        if (statusState.canAutoRepair && !isAutoRepairing) {
+                            Button(
+                                onClick = onOpenRepairDialog,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("auto_repair_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoFixHigh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.auto_repair_button))
+                            }
+                        }
+                        if (lastRepairResult != null && lastRepairResult.combinedDiff.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = onOpenDiffDialog,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("view_diff_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Difference,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.view_diff_button))
+                            }
+                            if (lastRepairResult.fixedZipFile != null) {
+                                OutlinedButton(
+                                    onClick = onExportFixedZipClick,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("export_fixed_zip_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.FolderZip,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(stringResource(R.string.export_fixed_zip_button))
+                                }
+                            }
+                        }
+                        if (canBuildRecoveryApk && !isAutoRepairing) {
+                            Button(
+                                onClick = onBuildRecoveryApkClick,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("build_recovery_apk_failed_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoFixHigh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.build_recovery_apk_button))
+                            }
+                        }
+                    }
+                    if (lastRepairResult != null && !lastRepairResult.succeeded) {
+                        Text(
+                            text = "Auto-Repair (${lastRepairResult.attemptsRun}/5): ${lastRepairResult.stopReason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.warning
                         )
                     }
                     statusState.logFilePath?.let { path ->
@@ -1430,7 +1751,8 @@ private fun InfoBadge(label: String) {
 @Composable
 private fun ResultSummarySection(
     statusState: BuildStatusState,
-    onOpenResultClick: () -> Unit
+    onOpenResultClick: () -> Unit,
+    onQuickDownloadClick: (com.example.model.BuildArtifact) -> Unit = {}
 ) {
     val result = (statusState as? BuildStatusState.Succeeded)?.result
     Card(
@@ -1498,14 +1820,38 @@ private fun ResultSummarySection(
                     )
                 }
 
-                Button(
-                    onClick = onOpenResultClick,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("open_result_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(stringResource(R.string.view_last_result))
+                    Button(
+                        onClick = { onQuickDownloadClick(primary) },
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("home_quick_download_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.save_to_downloads),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenResultClick,
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("open_result_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.view_last_result),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             } else {
                 Text(
@@ -1578,6 +1924,161 @@ private fun NeedsInternetDialog(
                 modifier = Modifier.height(48.dp)
             ) {
                 Text("Later")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AutoRepairPermissionDialog(
+    hasApiKey: Boolean,
+    onRuleBasedOnly: () -> Unit,
+    onAllowGeminiAi: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.AutoFixHigh,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text(stringResource(R.string.repair_permission_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Safe rule-based fixes run locally on a COPY of your project first (never deletes files or features). Max 5 attempts; stops immediately if the same error repeats.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = if (hasApiKey) {
+                        "If code errors remain, may we send the full error log and affected source files to the Gemini API using your encrypted key?"
+                    } else {
+                        "No Gemini API key saved yet. Add your key in Settings to enable AI fixes after rule-based repair."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            if (hasApiKey) {
+                Button(
+                    onClick = onAllowGeminiAi,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("repair_allow_gemini_button")
+                ) {
+                    Text(stringResource(R.string.repair_with_gemini_button))
+                }
+            } else {
+                Button(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("repair_open_settings_button")
+                ) {
+                    Text(stringResource(R.string.settings_title))
+                }
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onRuleBasedOnly,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("repair_rule_only_button")
+                ) {
+                    Text(stringResource(R.string.repair_rule_only_button))
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text(stringResource(R.string.cancel_action))
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun RepairDiffDialog(
+    result: com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult,
+    onExportFixedZip: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val semantic = LocalSemanticColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.repair_diff_title)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Attempts: ${result.attemptsRun}/5 • ${result.stopReason}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = semantic.terminalSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(8.dp)
+                    ) {
+                        result.combinedDiff.lineSequence().take(300).forEach { line ->
+                            Text(
+                                text = line,
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    line.startsWith("+") && !line.startsWith("+++") -> semantic.success
+                                    line.startsWith("-") && !line.startsWith("---") -> MaterialTheme.colorScheme.error
+                                    line.startsWith("@@") -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (result.fixedZipFile != null) {
+                Button(
+                    onClick = onExportFixedZip,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("diff_export_fixed_zip_button")
+                ) {
+                    Text(stringResource(R.string.export_fixed_zip_button))
+                }
+            } else {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Close")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("Close")
             }
         }
     )

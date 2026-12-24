@@ -1,23 +1,31 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.model.ArtifactVariant
 import com.example.engine.build.BuildPipelineSnapshot
 import com.example.engine.build.LocalBuildEngine
 import com.example.engine.build.ResultBundlePackager
 import com.example.engine.install.ApkInstallerManager
 import com.example.engine.zip.SecureZipProcessor
 import com.example.model.BuildArtifact
+import com.example.model.BuildHistoryEntry
 import com.example.model.BuildOptions
 import com.example.model.BuildResult
 import com.example.model.BuildStatusState
 import com.example.model.ComponentStatus
 import com.example.model.InstallStatus
 import com.example.model.SelectedZipInfo
+import com.example.model.UniversalAppConfig
+import com.example.model.UniversalDetectedSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -41,7 +49,13 @@ data class Zip2ApkUiState(
     val onlineCacheStats: com.example.engine.gradle.OnlineMavenFetcher.CacheStats =
         com.example.engine.gradle.OnlineMavenFetcher.CacheStats(0, 0L),
     val smokeTestReport: com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport? = null,
-    val isRunningSmokeTest: Boolean = false
+    val isRunningSmokeTest: Boolean = false,
+    val maskedApiKey: String? = null,
+    val isAutoRepairing: Boolean = false,
+    val autoRepairStatus: String = "",
+    val lastRepairResult: com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult? = null,
+    val detectedSummary: UniversalDetectedSummary? = null,
+    val buildHistory: List<BuildHistoryEntry> = emptyList()
 )
 
 class Zip2ApkViewModel(application: Application) : AndroidViewModel(application) {
@@ -49,9 +63,10 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     private val zipProcessor = SecureZipProcessor()
     private val buildEngine = LocalBuildEngine(application.applicationContext, zipProcessor)
     private val apkInstaller = ApkInstallerManager(application.applicationContext)
+    private val apiKeyStore = com.example.engine.security.EncryptedApiKeyStore(application.applicationContext)
 
     private val _selectedZip = MutableStateFlow<SelectedZipInfo?>(null)
-    private val _buildOptions = MutableStateFlow(BuildOptions())
+    private val _buildOptions = MutableStateFlow(BuildOptions(autoFallbackApkOnError = true))
     private val _isBuilding = MutableStateFlow(false)
     private val _isImportingToolchain = MutableStateFlow(false)
     private val _pendingNavigateToResult = MutableStateFlow(false)
@@ -63,6 +78,12 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     )
     private val _smokeTestReport = MutableStateFlow<com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport?>(null)
     private val _isRunningSmokeTest = MutableStateFlow(false)
+    private val _maskedApiKey = MutableStateFlow(runCatching { apiKeyStore.getMaskedPreview() }.getOrNull())
+    private val _isAutoRepairing = MutableStateFlow(false)
+    private val _autoRepairStatus = MutableStateFlow("")
+    private val _lastRepairResult = MutableStateFlow<com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult?>(null)
+    private val _detectedSummary = MutableStateFlow<UniversalDetectedSummary?>(null)
+    private val _buildHistory = MutableStateFlow(runCatching { buildEngine.getBuildHistory() }.getOrDefault(emptyList()))
 
     private data class Flags(
         val selectedZip: SelectedZipInfo?,
@@ -95,8 +116,28 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private val smokeFlow = combine(_smokeTestReport, _isRunningSmokeTest) { report, running ->
-        report to running
+    private data class RepairUiFlags(
+        val maskedApiKey: String?,
+        val isAutoRepairing: Boolean,
+        val autoRepairStatus: String,
+        val lastRepairResult: com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult?
+    )
+
+    private val repairFlow = combine(
+        _maskedApiKey,
+        _isAutoRepairing,
+        _autoRepairStatus,
+        _lastRepairResult
+    ) { key, repairing, status, result ->
+        RepairUiFlags(key, repairing, status, result)
+    }
+
+    private val universalFlow = combine(_detectedSummary, _buildHistory) { summary, history ->
+        summary to history
+    }
+
+    private val smokeFlow = combine(_smokeTestReport, _isRunningSmokeTest, repairFlow, universalFlow) { report, running, repair, univ ->
+        listOf(report, running, repair, univ)
     }
 
     val uiState: StateFlow<Zip2ApkUiState> = combine(
@@ -105,7 +146,13 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         apkInstaller.installStatus,
         _onlineCacheStats,
         smokeFlow
-    ) { flags, pipeline, install, cacheStats, smoke ->
+    ) { flags, pipeline, install, cacheStats, extra ->
+        @Suppress("UNCHECKED_CAST")
+        val report = extra[0] as com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport?
+        val running = extra[1] as Boolean
+        val repair = extra[2] as RepairUiFlags
+        @Suppress("UNCHECKED_CAST")
+        val univ = extra[3] as Pair<UniversalDetectedSummary?, List<BuildHistoryEntry>>
         Zip2ApkUiState(
             selectedZip = flags.selectedZip,
             buildOptions = flags.buildOptions,
@@ -117,8 +164,14 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             snackbarMessage = flags.snackbarMessage,
             customKeystoreSummary = flags.customKeystoreSummary,
             onlineCacheStats = cacheStats,
-            smokeTestReport = smoke.first,
-            isRunningSmokeTest = smoke.second
+            smokeTestReport = report,
+            isRunningSmokeTest = running,
+            maskedApiKey = repair.maskedApiKey,
+            isAutoRepairing = repair.isAutoRepairing,
+            autoRepairStatus = repair.autoRepairStatus,
+            lastRepairResult = repair.lastRepairResult,
+            detectedSummary = univ.first,
+            buildHistory = univ.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -146,9 +199,104 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
                 _selectedZip.value = info
                 apkInstaller.resetStatus()
                 buildEngine.resetPipeline(reInspectToolchain = false)
+                val summary = runCatching { buildEngine.inspectSelectedInput(info) }
+                    .getOrElse { com.example.engine.universal.UniversalInputDetector.quickPreviewFromName(info.displayName) }
+                _detectedSummary.value = summary
+                _buildOptions.value = _buildOptions.value.copy(
+                    universalAppConfig = UniversalAppConfig(
+                        appName = summary.suggestedAppName,
+                        packageName = summary.suggestedPackageName,
+                        versionName = summary.suggestedVersionName,
+                        versionCode = summary.suggestedVersionCode
+                    )
+                )
             }.onFailure { err ->
-                _snackbarMessage.value = err.message ?: "Unable to read selected ZIP metadata."
+                _snackbarMessage.value = err.message ?: "Unable to read selected file metadata."
             }
+        }
+    }
+
+    fun updateUniversalConfig(transform: (UniversalAppConfig) -> UniversalAppConfig) {
+        if (_isBuilding.value) return
+        _buildOptions.value = _buildOptions.value.copy(
+            universalAppConfig = transform(_buildOptions.value.universalAppConfig)
+        )
+    }
+
+    fun onCustomIconSelected(uri: Uri) {
+        if (_isBuilding.value) return
+        val context = getApplication<Application>()
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = runCatching { zipProcessor.queryUriMetadata(context.contentResolver, uri) }.getOrNull()
+            updateUniversalConfig {
+                it.copy(
+                    customIconUriString = uri.toString(),
+                    customIconDisplayName = info?.displayName ?: "custom_icon.png"
+                )
+            }
+        }
+    }
+
+    fun clearCustomIcon() {
+        updateUniversalConfig { it.copy(customIconUriString = null, customIconDisplayName = null) }
+    }
+
+    fun refreshHistory() {
+        _buildHistory.value = runCatching { buildEngine.getBuildHistory() }.getOrDefault(emptyList())
+    }
+
+    fun deleteHistoryEntry(entry: BuildHistoryEntry) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _buildHistory.value = buildEngine.deleteBuildHistoryEntry(entry.jobId, deleteFiles = true)
+            _snackbarMessage.value = "Removed ${entry.appName} from history."
+        }
+    }
+
+    fun clearBuildHistory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            buildEngine.clearBuildHistory()
+            _buildHistory.value = emptyList()
+            _snackbarMessage.value = "Build history cleared."
+        }
+    }
+
+    fun installHistoryEntry(entry: BuildHistoryEntry, onLaunchConfirmation: (Intent) -> Unit) {
+        val file = File(entry.primaryArtifactPath)
+        if (!file.isFile) {
+            _snackbarMessage.value = "File no longer exists on device."
+            return
+        }
+        val artifact = BuildArtifact(
+            fileName = entry.primaryArtifactName,
+            filePath = entry.primaryArtifactPath,
+            sizeBytes = file.length(),
+            sha256 = entry.sha256,
+            variant = com.example.model.ArtifactVariant.RELEASE_APK,
+            isSigned = true,
+            signatureVerified = true,
+            signatureScheme = null
+        )
+        installApk(artifact, onLaunchConfirmation)
+    }
+
+    fun buildShareHistoryIntent(entry: BuildHistoryEntry): Intent? {
+        val file = File(entry.primaryArtifactPath)
+        if (!file.isFile) {
+            _snackbarMessage.value = "File no longer exists on device."
+            return null
+        }
+        val context = getApplication<Application>()
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val mime = if (entry.primaryArtifactName.endsWith(".apk", true)) {
+            "application/vnd.android.package-archive"
+        } else "application/octet-stream"
+        return Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
 
@@ -160,6 +308,7 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     fun clearSelectedZip() {
         if (_isBuilding.value) return
         _selectedZip.value = null
+        _detectedSummary.value = null
         apkInstaller.resetStatus()
         viewModelScope.launch {
             buildEngine.resetPipeline(reInspectToolchain = false)
@@ -177,12 +326,100 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             try {
                 buildEngine.runBuild(target, _buildOptions.value, allowOnlineDownload = allowOnlineDownload)
                 _onlineCacheStats.value = buildEngine.getOnlineCacheStats()
+                _buildHistory.value = buildEngine.getBuildHistory()
                 if (buildEngine.snapshot.value.statusState is BuildStatusState.Succeeded) {
                     _pendingNavigateToResult.value = true
                 }
             } finally {
                 _isBuilding.value = false
                 activeBuildJob = null
+            }
+        }
+    }
+
+    fun buildFromStudioFiles(
+        appName: String,
+        packageName: String,
+        files: List<com.example.ui.screens.StudioFile>,
+        onReadyToBuild: () -> Unit
+    ) {
+        if (_isBuilding.value || files.isEmpty()) return
+        val context = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val outFile = packageStudioFilesToCache(context, appName, files)
+            val info = SelectedZipInfo(
+                uriString = Uri.fromFile(outFile).toString(),
+                displayName = outFile.name,
+                sizeBytes = outFile.length()
+            )
+            val summary = runCatching { buildEngine.inspectSelectedInput(info) }
+                .getOrElse { com.example.engine.universal.UniversalInputDetector.quickPreviewFromName(info.displayName) }
+            _selectedZip.value = info
+            _detectedSummary.value = summary
+            _buildOptions.value = _buildOptions.value.copy(
+                universalAppConfig = _buildOptions.value.universalAppConfig.copy(
+                    appName = appName.trim().ifBlank { summary.suggestedAppName },
+                    packageName = packageName.trim()
+                        .takeIf { com.example.engine.universal.UniversalInputDetector.isValidPackageName(it) }
+                        ?: summary.suggestedPackageName
+                )
+            )
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onReadyToBuild()
+                startApkBuild(allowOnlineDownload = false)
+            }
+        }
+    }
+
+    fun writeStudioProjectZip(
+        appName: String,
+        files: List<com.example.ui.screens.StudioFile>,
+        destUri: Uri
+    ) {
+        val context = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val safeName = appName.replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "studio_project" }
+                val tmp = File(context.cacheDir, "studio_export/$safeName.zip").apply {
+                    parentFile?.mkdirs()
+                }
+                writeFilesToZip(files, tmp)
+                context.contentResolver.openOutputStream(destUri)?.use { out ->
+                    FileInputStream(tmp).use { input -> input.copyTo(out) }
+                } ?: error("Cannot open output stream for destination.")
+            }.onSuccess {
+                _snackbarMessage.value = "Saved Code Studio project ZIP."
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Failed to save Studio project."
+            }
+        }
+    }
+
+    private fun packageStudioFilesToCache(
+        context: android.content.Context,
+        appName: String,
+        files: List<com.example.ui.screens.StudioFile>
+    ): File {
+        val dir = File(context.cacheDir, "studio_builds").apply { mkdirs() }
+        return if (files.size == 1) {
+            val single = files.first()
+            val safe = single.name.substringAfterLast('/').replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "main.txt" }
+            File(dir, safe).apply { writeText(single.content, Charsets.UTF_8) }
+        } else {
+            val safeName = appName.replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "studio_project" }
+            File(dir, "$safeName.zip").also { writeFilesToZip(files, it) }
+        }
+    }
+
+    private fun writeFilesToZip(files: List<com.example.ui.screens.StudioFile>, zipFile: File) {
+        java.util.zip.ZipOutputStream(zipFile.outputStream().buffered()).use { zos ->
+            files.forEach { sf ->
+                val cleanEntry = sf.name.trim().replace('\\', '/').trimStart('/')
+                    .replace("..", "_")
+                if (cleanEntry.isBlank()) return@forEach
+                zos.putNextEntry(java.util.zip.ZipEntry(cleanEntry))
+                zos.write(sf.content.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
             }
         }
     }
@@ -195,6 +432,35 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
 
     fun retryBuildWithInternet() {
         startApkBuild(allowOnlineDownload = true)
+    }
+
+    fun buildRecoveryApkOffline(headline: String? = null, reason: String? = null) {
+        val target = _selectedZip.value ?: run {
+            _snackbarMessage.value = "Select a file or project ZIP first."
+            return
+        }
+        if (_isBuilding.value) return
+        apkInstaller.resetStatus()
+        activeBuildJob = viewModelScope.launch {
+            _isBuilding.value = true
+            try {
+                buildEngine.runBuild(
+                    selectedZip = target,
+                    options = _buildOptions.value,
+                    allowOnlineDownload = false,
+                    forceRecoveryApk = true,
+                    forceRecoveryHeadline = headline,
+                    forceRecoveryReason = reason
+                )
+                _buildHistory.value = buildEngine.getBuildHistory()
+                if (buildEngine.snapshot.value.statusState is BuildStatusState.Succeeded) {
+                    _pendingNavigateToResult.value = true
+                }
+            } finally {
+                _isBuilding.value = false
+                activeBuildJob = null
+            }
+        }
     }
 
     fun dismissNeedsInternetPrompt() {
@@ -318,6 +584,105 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun saveArtifactToDownloads(
+        artifact: BuildArtifact,
+        onFallbackToPicker: (() -> Unit)? = null
+    ) {
+        val context = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            val sourceFile = File(artifact.filePath)
+            if (!sourceFile.isFile) {
+                _snackbarMessage.value = "File no longer exists on device: ${artifact.fileName}"
+                return@launch
+            }
+            val mime = if (
+                artifact.variant == ArtifactVariant.RELEASE_AAB ||
+                artifact.fileName.endsWith(".aab", ignoreCase = true)
+            ) {
+                "application/octet-stream"
+            } else {
+                "application/vnd.android.package-archive"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, artifact.fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZIP2APK")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                var insertedUri: Uri? = null
+                runCatching {
+                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("MediaStore could not create file in Downloads.")
+                    insertedUri = uri
+                    resolver.openOutputStream(uri)?.use { output ->
+                        FileInputStream(sourceFile).use { input ->
+                            input.copyTo(output, bufferSize = 16 * 1024)
+                        }
+                    } ?: error("Unable to write to Downloads stream.")
+                    val complete = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, complete, null, null)
+                }.onSuccess {
+                    _snackbarMessage.value = "Saved to Downloads/ZIP2APK/${artifact.fileName}"
+                }.onFailure { err ->
+                    insertedUri?.let { uri -> runCatching { resolver.delete(uri, null, null) } }
+                    if (onFallbackToPicker != null) {
+                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                            _snackbarMessage.value = "Opening Save As picker (${err.message ?: "Downloads unavailable"})."
+                            onFallbackToPicker()
+                        }
+                    } else {
+                        _snackbarMessage.value = "Download failed: ${err.message ?: "Use Save As…"}"
+                    }
+                }
+            } else {
+                if (onFallbackToPicker != null) {
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        onFallbackToPicker()
+                    }
+                } else {
+                    val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "ZIP2APK").apply { mkdirs() }
+                    runCatching {
+                        val dest = File(dir, artifact.fileName)
+                        sourceFile.copyTo(dest, overwrite = true)
+                        dest
+                    }.onSuccess { dest ->
+                        _snackbarMessage.value = "Saved to ${dest.absolutePath}"
+                    }.onFailure { err ->
+                        _snackbarMessage.value = "Download failed: ${err.message ?: "Use Save As…"}"
+                    }
+                }
+            }
+        }
+    }
+
+    fun saveHistoryEntryToDownloads(
+        entry: BuildHistoryEntry,
+        onFallbackToPicker: (() -> Unit)? = null
+    ) {
+        val variant = if (entry.primaryArtifactName.endsWith(".aab", ignoreCase = true)) {
+            ArtifactVariant.RELEASE_AAB
+        } else if (entry.variantLabel.contains("Debug", ignoreCase = true)) {
+            ArtifactVariant.DEBUG_APK
+        } else {
+            ArtifactVariant.RELEASE_APK
+        }
+        val artifact = BuildArtifact(
+            fileName = entry.primaryArtifactName,
+            filePath = entry.primaryArtifactPath,
+            sizeBytes = entry.sizeBytes,
+            sha256 = entry.sha256,
+            variant = variant,
+            isSigned = true,
+            signatureVerified = true,
+            signatureScheme = null
+        )
+        saveArtifactToDownloads(artifact, onFallbackToPicker = onFallbackToPicker)
+    }
+
     fun exportOutputsZipToUri(buildResult: BuildResult, destUri: Uri) {
         val context = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
@@ -433,6 +798,80 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         apkInstaller.resetStatus()
         viewModelScope.launch {
             buildEngine.resetPipeline(reInspectToolchain = false)
+        }
+    }
+
+    fun saveGeminiApiKey(rawKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                apiKeyStore.saveApiKey(rawKey)
+                _maskedApiKey.value = apiKeyStore.getMaskedPreview()
+            }.onSuccess {
+                _snackbarMessage.value = "Gemini API key saved encrypted."
+            }.onFailure { err ->
+                _snackbarMessage.value = "Could not encrypt key: ${err.message ?: err.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyStore.clearApiKey()
+            _maskedApiKey.value = null
+            _snackbarMessage.value = "Gemini API key removed."
+        }
+    }
+
+    fun startAutoRepair(allowGeminiApi: Boolean) {
+        if (_isBuilding.value || _isAutoRepairing.value) return
+        viewModelScope.launch {
+            _isAutoRepairing.value = true
+            _autoRepairStatus.value = "Preparing safe project copy…"
+            val apiKey = if (allowGeminiApi) {
+                runCatching { apiKeyStore.loadApiKey() }.getOrNull()
+            } else null
+            if (allowGeminiApi && apiKey.isNullOrBlank()) {
+                _isAutoRepairing.value = false
+                _autoRepairStatus.value = ""
+                _snackbarMessage.value = "Add your Gemini API key in Settings first."
+                return@launch
+            }
+            val result = buildEngine.runAutoRepair(
+                options = _buildOptions.value,
+                allowGeminiApi = allowGeminiApi,
+                geminiApiKey = apiKey,
+                onStatus = { status -> _autoRepairStatus.value = status }
+            )
+            _isAutoRepairing.value = false
+            _autoRepairStatus.value = ""
+            result.onSuccess { session ->
+                _lastRepairResult.value = session
+                _snackbarMessage.value = session.stopReason
+                if (session.succeeded) {
+                    _pendingNavigateToResult.value = true
+                }
+            }.onFailure { err ->
+                _snackbarMessage.value = "Auto-repair failed: ${err.message ?: err.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun exportFixedZipToUri(destUri: Uri) {
+        val context = getApplication<Application>()
+        val sourceFile = _lastRepairResult.value?.fixedZipFile ?: buildEngine.lastFixedZipFile
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                require(sourceFile.isFile) { "No repaired project ZIP available yet." }
+                context.contentResolver.openOutputStream(destUri)?.use { output ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                } ?: error("Unable to open destination ZIP stream.")
+            }.onSuccess {
+                _snackbarMessage.value = "Saved fixed project ZIP successfully."
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Failed to export fixed ZIP."
+            }
         }
     }
 

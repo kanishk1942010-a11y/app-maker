@@ -48,13 +48,122 @@ data class BuildOptions(
     val shrinkDebugApk: Boolean = true,
     val allowDebugDexFallbackForRelease: Boolean = false,
     /** Empty set = universal APK/AAB containing all ABIs; non-empty keeps only matching native ABI libs. */
-    val abiFilters: Set<String> = emptySet()
+    val abiFilters: Set<String> = emptySet(),
+    /** Enables full universal conversion for web/HTML, single .kt/.java, source-only ZIP, PDF/docs/media, APK/AAB/split bundles, and any file. */
+    val universalAppConfig: UniversalAppConfig = UniversalAppConfig(),
+    /** When true, if native compile still fails after safe auto-repair, emit an honest signed Diagnostic & Source Recovery APK. */
+    val autoFallbackApkOnError: Boolean = false
+)
+
+enum class ScreenOrientationOption(val label: String, val manifestValue: String) {
+    AUTO("Auto", "unspecified"),
+    PORTRAIT("Portrait", "portrait"),
+    LANDSCAPE("Landscape", "landscape")
+}
+
+enum class UniversalInputKind(
+    val displayTitle: String,
+    val badgeLabel: String,
+    val isResignPipeline: Boolean = false,
+    val usesWebViewTemplate: Boolean = false
+) {
+    ANDROID_GRADLE_ZIP("Android Gradle Project", "GRADLE"),
+    ANDROID_ECLIPSE_ZIP("Legacy Android / Manifest ZIP", "ANDROID"),
+    SOURCE_ONLY_ZIP("Kotlin / Java Source ZIP", "SOURCE"),
+    WEB_ARCHIVE_ZIP("Web / HTML5 / PWA / Dist ZIP", "WEB APP", usesWebViewTemplate = true),
+    SINGLE_HTML("HTML Web Page", "HTML APP", usesWebViewTemplate = true),
+    SINGLE_KOTLIN_OR_JAVA("Single Kotlin / Java File", "CODE APP"),
+    PYTHON_APP("Python Script / Project (In-APK Engine)", "PYTHON"),
+    JS_TS_APP("JavaScript / TypeScript / JSX App", "JS / TS", usesWebViewTemplate = true),
+    CSS_PREVIEW_APP("CSS / SCSS Stylesheet Preview App", "CSS APP", usesWebViewTemplate = true),
+    C_CPP_APP("C / C++ Program (In-APK Engine)", "C / C++"),
+    GO_APP("Go Program (In-APK Engine)", "GO"),
+    RUST_APP("Rust Program (In-APK Engine)", "RUST"),
+    CSHARP_APP("C# Program (In-APK Engine)", "C#"),
+    PHP_APP("PHP Script / Web Template (In-APK Engine)", "PHP", usesWebViewTemplate = true),
+    RUBY_APP("Ruby Script (In-APK Engine)", "RUBY"),
+    DART_APP("Dart / Flutter Logic (In-APK Engine)", "DART"),
+    SWIFT_APP("Swift Script (In-APK Engine)", "SWIFT"),
+    LUA_APP("Lua Script (In-APK Engine)", "LUA"),
+    SHELL_APP("Shell / Bash Script (In-APK Sandbox)", "SHELL"),
+    R_APP("R Statistical Script (In-APK Engine)", "R LANG"),
+    PERL_APP("Perl Script (In-APK Engine)", "PERL"),
+    SQL_DATABASE_APP("SQL Database App (Native SQLite)", "SQL DB"),
+    MARKDOWN_APP("Markdown Rich Document App", "MARKDOWN", usesWebViewTemplate = true),
+    DATA_EXPLORER_APP("JSON / CSV Data Explorer App", "DATA APP"),
+    EXISTING_APK("Existing APK (Re-Sign & Align)", "APK SIGN", isResignPipeline = true),
+    EXISTING_AAB("Existing AAB (Re-Sign & Verify)", "AAB SIGN", isResignPipeline = true),
+    SPLIT_APK_BUNDLE("Split APK Bundle (.apks/.xapk/.apkm)", "BUNDLE", isResignPipeline = true),
+    PDF_DOCUMENT("PDF Document (Native Reader)", "PDF APP"),
+    TEXT_DOCUMENT("Text / Code / Config Reader", "READER"),
+    IMAGE_MEDIA("Image File (Native Viewer)", "IMAGE"),
+    AUDIO_MEDIA("Audio File (Native Player)", "AUDIO"),
+    VIDEO_MEDIA("Video File (Native Player)", "VIDEO"),
+    ARCHIVE_GENERIC_ZIP("Generic ZIP (Embedded Browser)", "ARCHIVE"),
+    GENERIC_ANY_FILE("Generic File (Native Vault)", "FILE APP")
+}
+
+data class UniversalAppConfig(
+    val appName: String = "",
+    val packageName: String = "",
+    val versionName: String = "1.0.0",
+    val versionCode: Int = 1,
+    val minSdk: Int = 24,
+    val targetSdk: Int = 35,
+    val orientation: ScreenOrientationOption = ScreenOrientationOption.AUTO,
+    val enableJavaScript: Boolean = true,
+    val enableZoom: Boolean = true,
+    val enableFullscreen: Boolean = false,
+    val allowExternalLinks: Boolean = true,
+    val darkTheme: Boolean = false,
+    val requestInternet: Boolean = true,
+    val requestCamera: Boolean = false,
+    val requestMicrophone: Boolean = false,
+    val requestLocation: Boolean = false,
+    val requestVibrate: Boolean = false,
+    val requestWakeLock: Boolean = false,
+    val customIconUriString: String? = null,
+    val customIconDisplayName: String? = null
+)
+
+data class UniversalDetectedSummary(
+    val kind: UniversalInputKind,
+    val suggestedAppName: String,
+    val suggestedPackageName: String,
+    val suggestedVersionName: String = "1.0.0",
+    val suggestedVersionCode: Int = 1,
+    val entryDetail: String = "",
+    val detectedMimeType: String = "application/octet-stream",
+    val hasDetectedIcon: Boolean = false,
+    val supportsCustomization: Boolean = true,
+    val notes: List<String> = emptyList()
+)
+
+data class BuildHistoryEntry(
+    val jobId: String,
+    val appName: String,
+    val packageId: String,
+    val inputKindLabel: String,
+    val sourceFileName: String,
+    val primaryArtifactPath: String,
+    val primaryArtifactName: String,
+    val variantLabel: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val timestampMs: Long,
+    val outputFolderPath: String
 )
 
 enum class ProjectType(val title: String, val isSupportedNativeAndroid: Boolean) {
     KOTLIN_ANDROID_GRADLE("Kotlin Android Gradle Project", true),
     JAVA_ANDROID_GRADLE("Java Android Gradle Project", true),
     ANDROID_STUDIO_MULTI_MODULE("Android Studio Multi-Module Project", true),
+    WEB_NATIVE_WRAPPER("Native WebView Android App", true),
+    SOURCE_SYNTHESIZED_ANDROID("Synthesized Native Android App", true),
+    NATIVE_VIEWER_APP("Native Document / Media / File App", true),
+    RESIGNED_APK_PACKAGE("Re-Signed Android APK Package", true),
+    RESIGNED_AAB_BUNDLE("Re-Signed Android App Bundle", true),
+    RESIGNED_SPLIT_BUNDLE("Re-Signed Split APK Bundle", true),
     UNSUPPORTED_WEB_ARCHIVE("Web / HTML Archive (Unsupported)", false),
     UNSUPPORTED_UNKNOWN("Unsupported Archive Structure", false)
 }
@@ -218,7 +327,10 @@ data class BuildResult(
     val releaseDexFallbackWarning: String? = null,
     val aabWarning: String? = null,
     val versionSubstitutions: List<String> = emptyList(),
-    val dependencyWarnings: List<String> = emptyList()
+    val dependencyWarnings: List<String> = emptyList(),
+    val autoFixNotes: List<String> = emptyList(),
+    val isRecoveryFallbackApk: Boolean = false,
+    val recoveryErrorSummary: String? = null
 ) {
     val primaryApk: BuildArtifact?
         get() = releaseApk ?: debugApk
@@ -271,7 +383,11 @@ sealed interface BuildStatusState {
         val stage: BuildStage,
         val headline: String,
         val errorMessage: String,
-        val logFilePath: String? = null
+        val logFilePath: String? = null,
+        val reasonHindi: String = "",
+        val nextStepHindi: String = "",
+        val fullLogText: String = "",
+        val canAutoRepair: Boolean = false
     ) : BuildStatusState
 
     data class Succeeded(

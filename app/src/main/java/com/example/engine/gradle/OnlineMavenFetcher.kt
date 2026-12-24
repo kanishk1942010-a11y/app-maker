@@ -23,7 +23,9 @@ class OnlineMavenFetcher(
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 30_000,
     private val maxArtifactBytes: Long = 60L * 1024L * 1024L,
-    private val maxArtifactsPerBuild: Int = 400
+    private val maxArtifactsPerBuild: Int = 400,
+    private val maxRetries: Int = 3,
+    private val retryBackoffMs: Long = 250L
 ) {
 
     data class FetchResult(
@@ -533,9 +535,11 @@ class OnlineMavenFetcher(
         val downloaded = linkedSetOf<String>()
         val failed = linkedMapOf<String, String>()
         val visitedGa = mutableSetOf<String>()
+        val downloadedVersionByGa = mutableMapOf<String, String>()
         val bomManaged = mutableMapOf<String, String>()
         var skippedLocal = 0
         var totalBytes = 0L
+        var hasGuava = false
 
         val familyLocked = mutableMapOf<String, String>()
         val queue = ArrayDeque<String>()
@@ -557,6 +561,9 @@ class OnlineMavenFetcher(
             if (cleaned.isNotBlank()) {
                 queue.add(cleaned)
                 val p = cleaned.split(":")
+                if (p.size >= 2 && p[0] == "com.google.guava" && p[1] == "guava") {
+                    hasGuava = true
+                }
                 val spec = OfflineDependencyResolver.parseVersionSpec(p.getOrNull(2))
                 val fk = if (p.size >= 2) OfflineDependencyResolver.familyKeyOf(p[0], p[1]) else null
                 if (spec != null && fk != null && isSafeCoordinateSegment(spec.version)) {
@@ -601,19 +608,36 @@ class OnlineMavenFetcher(
             if (isRedundantMultidex(group, artifact, minSdk)) {
                 continue
             }
+            if (group == "com.google.guava" && artifact == "guava") {
+                hasGuava = true
+            }
+            if (hasGuava && OfflineDependencyResolver.isListenableFuture1Coord(group, artifact, requestedVersion)) {
+                onLog("[online] Skipped $group:$artifact:${requestedVersion ?: "1.0"} (Guava already provides ListenableFuture).")
+                continue
+            }
 
             val ga = "$group:$artifact"
-            if (!visitedGa.add(ga)) continue
+            val prevVer = downloadedVersionByGa[ga]
+            if (prevVer != null) {
+                val isUpgrade = lockedVersion == null &&
+                    requestedVersion != null &&
+                    OfflineDependencyResolver.compareVersionsAsc(requestedVersion, prevVer) > 0
+                if (!isUpgrade) continue
+            } else if (ga in visitedGa && requestedVersion == null) {
+                continue
+            }
+            visitedGa.add(ga)
 
             // Skip downloading artifacts that are already complete locally (bundled repo or cache).
             if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, requestedVersion, isStrict = isStrictPin)) {
                 skippedLocal++
+                if (requestedVersion != null) downloadedVersionByGa[ga] = requestedVersion
                 continue
             }
 
             onProgress(downloaded.size, downloaded.size + queue.size + 1, requestedVersion?.let { "$ga:$it" } ?: ga)
 
-            val resolvedVersion = requestedVersion ?: resolveLatestVersion(normalizedRepos, group, artifact)
+            val resolvedVersion = requestedVersion ?: resolveLatestVersion(normalizedRepos, group, artifact, isCancelled)
             if (resolvedVersion == null || !isSafeCoordinateSegment(resolvedVersion)) {
                 failed[cleaned] = "Artifact not found in Google Maven, Maven Central, or JitPack."
                 onLog("[online-WARN] Could not resolve version for $ga")
@@ -627,6 +651,7 @@ class OnlineMavenFetcher(
             val fullCoord = "$ga:$resolvedVersion"
             if (isSatisfiedLocally(localRepos, cacheDir, group, artifact, resolvedVersion, isStrict = isStrictPin)) {
                 skippedLocal++
+                downloadedVersionByGa[ga] = resolvedVersion
                 continue
             }
 
@@ -643,17 +668,19 @@ class OnlineMavenFetcher(
                 version = resolvedVersion,
                 targetDir = targetDir,
                 cacheDir = cacheDir,
-                cacheCanonical = cacheCanonical
+                cacheCanonical = cacheCanonical,
+                isCancelled = isCancelled
             )
 
             if (fetchOutcome == null) {
-                failed[fullCoord] = "Not found or download failed from configured Maven repositories."
+                failed[fullCoord] = "Not found or download failed from configured Maven repositories (after retries)."
                 onLog("[online-WARN] Failed to download $fullCoord")
                 continue
             }
 
             totalBytes += fetchOutcome.bytesDownloaded
             downloaded.add(fullCoord)
+            downloadedVersionByGa[ga] = resolvedVersion
             onLog("[online] Cached $fullCoord (${formatCompactBytes(fetchOutcome.bytesDownloaded)}) from ${fetchOutcome.repoUrl}")
 
             // Record BOM managed versions first so transitive versionless coords can use them.
@@ -669,12 +696,18 @@ class OnlineMavenFetcher(
                 val depParts = dep.split(":")
                 if (depParts.size < 2) return@forEach
                 val depGa = "${depParts[0]}:${depParts[1]}"
-                if (depGa in visitedGa) return@forEach
                 if (isRedundantMultidex(depParts[0], depParts[1], minSdk)) return@forEach
                 val depSpec = OfflineDependencyResolver.parseVersionSpec(depParts.getOrNull(2))
                 val depFamily = OfflineDependencyResolver.familyKeyOf(depParts[0], depParts[1])
                 val depLocked = depFamily?.let { familyLocked[it] }
                 val depVer = depLocked ?: depSpec?.version ?: bomManaged[depGa]
+                if (hasGuava && OfflineDependencyResolver.isListenableFuture1Coord(depParts[0], depParts[1], depVer)) {
+                    return@forEach
+                }
+                val alreadyVer = downloadedVersionByGa[depGa]
+                if (alreadyVer != null && (depVer == null || depLocked != null || OfflineDependencyResolver.compareVersionsAsc(depVer, alreadyVer) <= 0)) {
+                    return@forEach
+                }
                 val depStrict = depSpec?.isStrict == true || depLocked != null
                 val finalDep = when {
                     depVer != null -> "$depGa:$depVer"
@@ -713,13 +746,15 @@ class OnlineMavenFetcher(
         version: String,
         targetDir: File,
         cacheDir: File,
-        cacheCanonical: String
+        cacheCanonical: String,
+        isCancelled: () -> Boolean = { false }
     ): ArtifactDownloadOutcome? {
         val basePath = "${group.replace('.', '/')}/$artifact/$version/$artifact-$version"
         for (repo in repos) {
+            if (isCancelled()) return null
             val pomUrl = "$repo$basePath.pom"
             val pomFile = File(targetDir, "$artifact-$version.pom")
-            val pomBytes = downloadToFile(pomUrl, pomFile, cacheCanonical) ?: continue
+            val pomBytes = downloadToFile(pomUrl, pomFile, cacheCanonical, isCancelled) ?: continue
 
             var totalBytes = pomBytes
             val pomText = runCatching { pomFile.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -727,7 +762,7 @@ class OnlineMavenFetcher(
 
             // Optional Gradle .module metadata (404 is normal).
             val moduleFile = File(targetDir, "$artifact-$version.module")
-            val moduleBytes = downloadToFile("$repo$basePath.module", moduleFile, cacheCanonical)
+            val moduleBytes = downloadToFile("$repo$basePath.module", moduleFile, cacheCanonical, isCancelled)
             val moduleDeps = mutableListOf<String>()
             var hasAvailableAtRedirect = false
             if (moduleBytes != null) {
@@ -747,8 +782,9 @@ class OnlineMavenFetcher(
                 }
                 var binaryBytes: Long? = null
                 for (ext in extensions) {
+                    if (isCancelled()) break
                     val binFile = File(targetDir, "$artifact-$version.$ext")
-                    val got = downloadToFile("$repo$basePath.$ext", binFile, cacheCanonical)
+                    val got = downloadToFile("$repo$basePath.$ext", binFile, cacheCanonical, isCancelled)
                     if (got != null && got > 0L) {
                         binaryBytes = got
                         break
@@ -773,7 +809,7 @@ class OnlineMavenFetcher(
                     val pBase = "${pParts[0].replace('.', '/')}/${pParts[1]}/${pParts[2]}/${pParts[1]}-${pParts[2]}.pom"
                     val pFile = File(cacheDir, pBase)
                     if (!pFile.isFile) {
-                        downloadToFile("$repo$pBase", pFile, cacheCanonical)?.let { totalBytes += it }
+                        downloadToFile("$repo$pBase", pFile, cacheCanonical, isCancelled)?.let { totalBytes += it }
                     }
                 }
             }
@@ -791,11 +827,13 @@ class OnlineMavenFetcher(
     private fun resolveLatestVersion(
         repos: List<String>,
         group: String,
-        artifact: String
+        artifact: String,
+        isCancelled: () -> Boolean = { false }
     ): String? {
         val path = "${group.replace('.', '/')}/$artifact/maven-metadata.xml"
         for (repo in repos) {
-            val xml = downloadText("$repo$path") ?: continue
+            if (isCancelled()) return null
+            val xml = downloadText("$repo$path", isCancelled) ?: continue
             val picked = pickBestVersionFromMetadataXml(xml)
             if (picked != null) return picked
         }
@@ -824,14 +862,15 @@ class OnlineMavenFetcher(
             if (requestedVersion == null) {
                 if (artifactDir.listFiles()?.any { isArtifactDirComplete(it) } == true) return true
             } else if (allowBundledMajorReuse) {
-                // Avoid re-downloading already bundled AndroidX/Kotlin stdlib deps when major version matches.
+                // Only skip downloading if a bundled same-major version is >= requestedVersion (never silently downgrade).
                 val reqMajor = requestedVersion.substringBefore('.').toIntOrNull()
                 if (root != cacheDir && reqMajor != null) {
-                    val hasCompatible = artifactDir.listFiles()?.any { verDir ->
+                    val hasCompatibleUpgrade = artifactDir.listFiles()?.any { verDir ->
                         isArtifactDirComplete(verDir) &&
-                            verDir.name.substringBefore('.').toIntOrNull() == reqMajor
+                            verDir.name.substringBefore('.').toIntOrNull() == reqMajor &&
+                            OfflineDependencyResolver.compareVersionsAsc(verDir.name, requestedVersion) >= 0
                     } == true
-                    if (hasCompatible) return true
+                    if (hasCompatibleUpgrade) return true
                 }
             }
         }
@@ -859,95 +898,141 @@ class OnlineMavenFetcher(
         return isPomOnly || hasRedirect || hasBin
     }
 
-    private fun downloadText(urlString: String): String? {
-        var currentUrl = urlString
-        for (hop in 0 until 5) {
-            val conn = openValidatedConnection(currentUrl) ?: return null
-            try {
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location") ?: return null
-                    val next = URI(currentUrl).resolve(loc).toString()
-                    if (currentUrl.startsWith("https://") && !next.startsWith("https://")) return null
-                    currentUrl = next
-                    continue
-                }
-                if (code != HttpURLConnection.HTTP_OK) return null
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val sb = StringBuilder()
-                    val buf = CharArray(8192)
-                    while (true) {
-                        val read = reader.read(buf)
-                        if (read <= 0) break
-                        sb.append(buf, 0, read)
-                        if (sb.length > 2 * 1024 * 1024) return null
+    private fun isRetryableHttpCode(code: Int): Boolean =
+        code == 429 || code in 500..599
+
+    private fun sleepBackoff(attempt: Int, isCancelled: () -> Boolean) {
+        if (isCancelled() || retryBackoffMs <= 0L) return
+        val delayMs = (retryBackoffMs * (attempt + 1)).coerceAtMost(2_000L)
+        try {
+            Thread.sleep(delayMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun downloadText(urlString: String, isCancelled: () -> Boolean = { false }): String? {
+        val attempts = maxRetries.coerceAtLeast(1)
+        for (attempt in 0 until attempts) {
+            if (isCancelled()) return null
+            var shouldRetry = false
+            var currentUrl = urlString
+            for (hop in 0 until 5) {
+                if (isCancelled()) return null
+                val conn = openValidatedConnection(currentUrl) ?: return null
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: return null
+                        val next = URI(currentUrl).resolve(loc).toString()
+                        if (currentUrl.startsWith("https://") && !next.startsWith("https://")) return null
+                        currentUrl = next
+                        continue
                     }
-                    sb.toString()
+                    if (isRetryableHttpCode(code)) {
+                        shouldRetry = true
+                        break
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) return null
+                    return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val read = reader.read(buf)
+                            if (read <= 0) break
+                            sb.append(buf, 0, read)
+                            if (sb.length > 2 * 1024 * 1024) return null
+                        }
+                        sb.toString()
+                    }
+                } catch (_: IOException) {
+                    shouldRetry = true
+                    break
+                } finally {
+                    conn.disconnect()
                 }
-            } catch (_: IOException) {
-                return null
-            } finally {
-                conn.disconnect()
             }
+            if (!shouldRetry || attempt == attempts - 1) break
+            sleepBackoff(attempt, isCancelled)
         }
         return null
     }
 
-    private fun downloadToFile(urlString: String, destFile: File, cacheCanonical: String): Long? {
+    private fun downloadToFile(
+        urlString: String,
+        destFile: File,
+        cacheCanonical: String,
+        isCancelled: () -> Boolean = { false }
+    ): Long? {
         if (!destFile.canonicalPath.startsWith(cacheCanonical)) return null
-        var currentUrl = urlString
-        for (hop in 0 until 5) {
-            val conn = openValidatedConnection(currentUrl) ?: return null
-            try {
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location") ?: return null
-                    val next = URI(currentUrl).resolve(loc).toString()
-                    if (currentUrl.startsWith("https://") && !next.startsWith("https://")) return null
-                    currentUrl = next
-                    continue
-                }
-                if (code != HttpURLConnection.HTTP_OK) return null
-                val contentLength = conn.contentLengthLong
-                if (contentLength > maxArtifactBytes) return null
-
-                destFile.parentFile?.mkdirs()
-                val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
-                var written = 0L
+        val attempts = maxRetries.coerceAtLeast(1)
+        for (attempt in 0 until attempts) {
+            if (isCancelled()) return null
+            var shouldRetry = false
+            var currentUrl = urlString
+            for (hop in 0 until 5) {
+                if (isCancelled()) return null
+                val conn = openValidatedConnection(currentUrl) ?: return null
                 try {
-                    conn.inputStream.use { input ->
-                        FileOutputStream(tmp).use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                written += read
-                                if (written > maxArtifactBytes) {
-                                    throw IOException("Artifact exceeded max allowed size")
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: return null
+                        val next = URI(currentUrl).resolve(loc).toString()
+                        if (currentUrl.startsWith("https://") && !next.startsWith("https://")) return null
+                        currentUrl = next
+                        continue
+                    }
+                    if (isRetryableHttpCode(code)) {
+                        shouldRetry = true
+                        break
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) return null
+                    val contentLength = conn.contentLengthLong
+                    if (contentLength > maxArtifactBytes) return null
+
+                    destFile.parentFile?.mkdirs()
+                    val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
+                    var written = 0L
+                    try {
+                        conn.inputStream.use { input ->
+                            FileOutputStream(tmp).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    if (isCancelled()) throw IOException("Download cancelled")
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    written += read
+                                    if (written > maxArtifactBytes) {
+                                        throw IOException("Artifact exceeded max allowed size")
+                                    }
+                                    output.write(buf, 0, read)
                                 }
-                                output.write(buf, 0, read)
                             }
                         }
-                    }
-                    if (written <= 0L) {
+                        if (written <= 0L) {
+                            tmp.delete()
+                            return null
+                        }
+                        if (destFile.exists()) destFile.delete()
+                        if (!tmp.renameTo(destFile)) {
+                            tmp.copyTo(destFile, overwrite = true)
+                            tmp.delete()
+                        }
+                        return written
+                    } catch (_: IOException) {
                         tmp.delete()
-                        return null
+                        shouldRetry = !isCancelled()
+                        break
                     }
-                    if (destFile.exists()) destFile.delete()
-                    if (!tmp.renameTo(destFile)) {
-                        tmp.copyTo(destFile, overwrite = true)
-                        tmp.delete()
-                    }
-                    return written
                 } catch (_: IOException) {
-                    tmp.delete()
-                    return null
+                    shouldRetry = !isCancelled()
+                    break
+                } finally {
+                    conn.disconnect()
                 }
-            } catch (_: IOException) {
-                return null
-            } finally {
-                conn.disconnect()
             }
+            if (!shouldRetry || attempt == attempts - 1) break
+            sleepBackoff(attempt, isCancelled)
         }
         return null
     }

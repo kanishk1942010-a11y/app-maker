@@ -18,11 +18,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,21 +35,28 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.PaddingValues
 import com.example.R
 import com.example.engine.build.formatBytes
 import com.example.model.BuildArtifact
 import com.example.model.BuildResult
 import com.example.ui.theme.LocalSemanticColors
 
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
@@ -62,17 +71,29 @@ fun ResultScreen(
     onInstallApk: (BuildArtifact) -> Unit = {},
     onOpenInstallSettings: () -> Unit = {},
     onLaunchInstalledApp: (String) -> Unit = {},
+    onSaveToDownloads: (BuildArtifact) -> Unit = {},
     onDownloadArtifact: (BuildArtifact) -> Unit,
     onDownloadOutputsZip: (BuildResult) -> Unit,
     onShareArtifact: (BuildArtifact) -> Unit,
     onShareOutputsZip: (BuildResult) -> Unit,
     onBuildAgainClick: () -> Unit,
+    snackbarMessage: String? = null,
+    onSnackbarDismissed: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalSemanticColors.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(snackbarMessage) {
+        if (!snackbarMessage.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(snackbarMessage)
+            onSnackbarDismissed()
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.result_screen_title)) },
@@ -158,7 +179,11 @@ fun ResultScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Build Completed Offline",
+                                text = if (buildResult.isRecoveryFallbackApk) {
+                                    "Diagnostic APK Created"
+                                } else {
+                                    "Build Completed Offline"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 color = semantic.success
                             )
@@ -167,6 +192,243 @@ fun ResultScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                        }
+                    }
+                }
+
+                // Primary action buttons pinned directly under the status banner so users never have to scroll to find Install or Download.
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier.testTag("result_quick_actions_card")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Android,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = primaryArtifact.fileName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("result_apk_filename")
+                                )
+                                Text(
+                                    text = "Size: ${formatBytes(primaryArtifact.sizeBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.testTag("result_apk_size")
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = { if (primaryApk != null) onInstallApk(primaryApk) },
+                            enabled = primaryApk != null && primaryApk.isSigned && primaryApk.signatureVerified,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("install_apk_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.InstallMobile,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.install_apk))
+                        }
+
+                        if (primaryApk == null) {
+                            Text(
+                                text = stringResource(R.string.aab_cannot_install_directly),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Button(
+                            onClick = { onSaveToDownloads(primaryArtifact) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("save_to_downloads_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${stringResource(R.string.save_to_downloads)} (${formatBytes(primaryArtifact.sizeBytes)})",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDownloadArtifact(primaryArtifact) },
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("download_apk_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.save_as_file),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (primaryApk != null) {
+                                OutlinedButton(
+                                    onClick = { onShareArtifact(primaryApk) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("share_apk_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Share,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.share_apk),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        if (installStatus !is InstallStatus.Idle) {
+                            InstallStatusCard(
+                                installStatus = installStatus,
+                                applicationId = buildResult.projectInfo.applicationId,
+                                onOpenInstallSettings = onOpenInstallSettings,
+                                onLaunchInstalledApp = onLaunchInstalledApp
+                            )
+                        }
+                    }
+                }
+
+                if (buildResult.isRecoveryFallbackApk) {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = semantic.warningContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.7f)),
+                        modifier = Modifier.testTag("recovery_apk_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.WarningAmber,
+                                contentDescription = null,
+                                tint = semantic.warning,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.recovery_apk_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = semantic.warning
+                                )
+                                Text(
+                                    text = stringResource(R.string.recovery_apk_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                buildResult.recoveryErrorSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                                    Text(
+                                        text = summary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (buildResult.autoFixNotes.isNotEmpty()) {
+                    Card(
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.testTag("auto_fixes_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "${stringResource(R.string.auto_fixes_title)} (${buildResult.autoFixNotes.size})",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                            }
+                            buildResult.autoFixNotes.take(12).forEach { note ->
+                                Text(
+                                    text = "• $note",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (buildResult.autoFixNotes.size > 12) {
+                                Text(
+                                    text = "• +${buildResult.autoFixNotes.size - 12} more fix(es) recorded in build log",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -182,30 +444,11 @@ fun ResultScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Android,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Column {
-                                Text(
-                                    text = primaryArtifact.fileName,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.testTag("result_apk_filename")
-                                )
-                                Text(
-                                    text = "Size: ${formatBytes(primaryArtifact.sizeBytes)}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.testTag("result_apk_size")
-                                )
-                            }
-                        }
+                        Text(
+                            text = "Signature & Artifact Details",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -319,58 +562,6 @@ fun ResultScreen(
                     }
                 }
 
-                Button(
-                    onClick = { if (primaryApk != null) onInstallApk(primaryApk) },
-                    enabled = primaryApk != null && primaryApk.isSigned && primaryApk.signatureVerified,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("install_apk_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.InstallMobile,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(stringResource(R.string.install_apk))
-                }
-
-                if (primaryApk == null) {
-                    Text(
-                        text = stringResource(R.string.aab_cannot_install_directly),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                if (installStatus !is InstallStatus.Idle) {
-                    InstallStatusCard(
-                        installStatus = installStatus,
-                        applicationId = buildResult.projectInfo.applicationId,
-                        onOpenInstallSettings = onOpenInstallSettings,
-                        onLaunchInstalledApp = onLaunchInstalledApp
-                    )
-                }
-
-                if (primaryApk != null) {
-                    Button(
-                        onClick = { onDownloadArtifact(primaryApk) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .testTag("download_apk_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.download_apk))
-                    }
-                }
-
                 buildResult.debugApk?.let { debug ->
                     OutlinedButton(
                         onClick = { onDownloadArtifact(debug) },
@@ -456,43 +647,20 @@ fun ResultScreen(
                     Text(stringResource(R.string.download_outputs_zip))
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                OutlinedButton(
+                    onClick = { onShareOutputsZip(buildResult) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("share_outputs_zip_button")
                 ) {
-                    if (primaryApk != null) {
-                        OutlinedButton(
-                            onClick = { onShareArtifact(primaryApk) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("share_apk_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.share_apk))
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = { onShareOutputsZip(buildResult) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("share_outputs_zip_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Share,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.share_outputs_zip))
-                    }
+                    Icon(
+                        imageVector = Icons.Filled.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.share_outputs_zip))
                 }
 
                 Button(

@@ -23,9 +23,13 @@ import com.example.engine.build.ResultBundlePackager
 import com.example.model.BuildArtifact
 import com.example.ui.Zip2ApkViewModel
 import com.example.ui.navigation.Routes
+import com.example.ui.screens.CodeStudioScreen
 import com.example.ui.screens.DiagnosticsScreen
+import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ResultScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StudioFile
 import com.example.ui.theme.Zip2ApkTheme
 
 class MainActivity : ComponentActivity() {
@@ -56,6 +60,14 @@ fun Zip2ApkApp(
     ) { uri ->
         if (uri != null) {
             viewModel.onZipSelected(uri)
+        }
+    }
+
+    val iconPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.onCustomIconSelected(uri)
         }
     }
 
@@ -107,6 +119,25 @@ fun Zip2ApkApp(
         }
     }
 
+    val createFixedZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { destUri ->
+        if (destUri != null) {
+            viewModel.exportFixedZipToUri(destUri)
+        }
+    }
+
+    var pendingStudioSave by remember { mutableStateOf<Pair<String, List<StudioFile>>?>(null) }
+    val createStudioZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { destUri ->
+        val payload = pendingStudioSave
+        pendingStudioSave = null
+        if (destUri != null && payload != null) {
+            viewModel.writeStudioProjectZip(payload.first, payload.second, destUri)
+        }
+    }
+
     LaunchedEffect(uiState.pendingNavigateToResult) {
         if (uiState.pendingNavigateToResult) {
             viewModel.consumeResultNavigation()
@@ -147,6 +178,31 @@ fun Zip2ApkApp(
                         launchSingleTop = true
                     }
                 },
+                onOpenSettingsClick = {
+                    navController.navigate(Routes.ROUTE_SETTINGS) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenHistoryClick = {
+                    viewModel.refreshHistory()
+                    navController.navigate(Routes.ROUTE_HISTORY) {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenStudioClick = {
+                    navController.navigate(Routes.ROUTE_STUDIO) {
+                        launchSingleTop = true
+                    }
+                },
+                onUpdateUniversalConfig = viewModel::updateUniversalConfig,
+                onPickCustomIconClick = {
+                    iconPickerLauncher.launch(
+                        androidx.activity.result.PickVisualMediaRequest(
+                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
+                onClearCustomIconClick = viewModel::clearCustomIcon,
                 onUpdateBuildOptions = viewModel::updateBuildOptions,
                 onImportCustomKeystoreClick = {
                     keystorePickerLauncher.launch(arrayOf("*/*"))
@@ -167,6 +223,32 @@ fun Zip2ApkApp(
                 },
                 onRetryBuildWithInternetClick = viewModel::retryBuildWithInternet,
                 onCancelInternetPromptClick = viewModel::dismissNeedsInternetPrompt,
+                onStartAutoRepair = viewModel::startAutoRepair,
+                onExportFixedZipClick = {
+                    createFixedZipLauncher.launch("repaired-project-fixed.zip")
+                },
+                onCopyFullLogClick = { text ->
+                    runCatching {
+                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("ZIP2APK Build Log", text))
+                    }
+                },
+                onBuildRecoveryApkClick = {
+                    viewModel.buildRecoveryApkOffline()
+                },
+                onQuickDownloadClick = { artifact ->
+                    viewModel.saveArtifactToDownloads(
+                        artifact = artifact,
+                        onFallbackToPicker = {
+                            pendingExportArtifact = artifact
+                            if (artifact.variant == com.example.model.ArtifactVariant.RELEASE_AAB) {
+                                createAabLauncher.launch(artifact.fileName)
+                            } else {
+                                createArtifactLauncher.launch(artifact.fileName)
+                            }
+                        }
+                    )
+                },
                 onSnackbarDismissed = viewModel::clearSnackbar
             )
         }
@@ -186,6 +268,19 @@ fun Zip2ApkApp(
                 },
                 onLaunchInstalledApp = { packageName ->
                     viewModel.launchInstalledApp(packageName)
+                },
+                onSaveToDownloads = { artifact ->
+                    viewModel.saveArtifactToDownloads(
+                        artifact = artifact,
+                        onFallbackToPicker = {
+                            pendingExportArtifact = artifact
+                            if (artifact.variant == com.example.model.ArtifactVariant.RELEASE_AAB) {
+                                createAabLauncher.launch(artifact.fileName)
+                            } else {
+                                createArtifactLauncher.launch(artifact.fileName)
+                            }
+                        }
+                    )
                 },
                 onDownloadArtifact = { artifact ->
                     pendingExportArtifact = artifact
@@ -216,7 +311,9 @@ fun Zip2ApkApp(
                 onBuildAgainClick = {
                     viewModel.resetForNewBuild()
                     navController.popBackStack(Routes.ROUTE_HOME, inclusive = false)
-                }
+                },
+                snackbarMessage = uiState.snackbarMessage,
+                onSnackbarDismissed = viewModel::clearSnackbar
             )
         }
 
@@ -246,6 +343,84 @@ fun Zip2ApkApp(
                             "*/*"
                         )
                     )
+                }
+            )
+        }
+
+        composable(Routes.ROUTE_SETTINGS) {
+            SettingsScreen(
+                maskedApiKey = uiState.maskedApiKey,
+                onBackClick = { navController.popBackStack() },
+                onSaveApiKey = viewModel::saveGeminiApiKey,
+                onClearApiKey = viewModel::clearGeminiApiKey
+            )
+        }
+
+        composable(Routes.ROUTE_HISTORY) {
+            HistoryScreen(
+                entries = uiState.buildHistory,
+                onBackClick = { navController.popBackStack() },
+                onInstallEntry = { entry ->
+                    viewModel.installHistoryEntry(entry) { confirmIntent ->
+                        runCatching { context.startActivity(confirmIntent) }
+                    }
+                },
+                onDownloadEntry = { entry ->
+                    viewModel.saveHistoryEntryToDownloads(
+                        entry = entry,
+                        onFallbackToPicker = {
+                            val variant = if (entry.primaryArtifactName.endsWith(".aab", true)) {
+                                com.example.model.ArtifactVariant.RELEASE_AAB
+                            } else if (entry.variantLabel.contains("Debug", true)) {
+                                com.example.model.ArtifactVariant.DEBUG_APK
+                            } else {
+                                com.example.model.ArtifactVariant.RELEASE_APK
+                            }
+                            pendingExportArtifact = BuildArtifact(
+                                fileName = entry.primaryArtifactName,
+                                filePath = entry.primaryArtifactPath,
+                                sizeBytes = entry.sizeBytes,
+                                sha256 = entry.sha256,
+                                variant = variant,
+                                isSigned = true,
+                                signatureVerified = true,
+                                signatureScheme = null
+                            )
+                            if (variant == com.example.model.ArtifactVariant.RELEASE_AAB) {
+                                createAabLauncher.launch(entry.primaryArtifactName)
+                            } else {
+                                createArtifactLauncher.launch(entry.primaryArtifactName)
+                            }
+                        }
+                    )
+                },
+                onShareEntry = { entry ->
+                    viewModel.buildShareHistoryIntent(entry)?.let { shareIntent ->
+                        runCatching {
+                            context.startActivity(Intent.createChooser(shareIntent, "Share ${entry.primaryArtifactName}"))
+                        }
+                    }
+                },
+                onDeleteEntry = viewModel::deleteHistoryEntry,
+                onClearAll = viewModel::clearBuildHistory,
+                snackbarMessage = uiState.snackbarMessage,
+                onSnackbarDismissed = viewModel::clearSnackbar
+            )
+        }
+
+        composable(Routes.ROUTE_STUDIO) {
+            CodeStudioScreen(
+                isBuilding = uiState.isBuilding,
+                onBackClick = { navController.popBackStack() },
+                onBuildApk = { appName, pkgName, files ->
+                    viewModel.buildFromStudioFiles(appName, pkgName, files) {
+                        navController.popBackStack(Routes.ROUTE_HOME, inclusive = false)
+                    }
+                },
+                onSaveZip = { appName, files ->
+                    pendingStudioSave = appName to files
+                    val safeName = appName.replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "studio_project" }
+                    createStudioZipLauncher.launch("$safeName.zip")
                 }
             )
         }

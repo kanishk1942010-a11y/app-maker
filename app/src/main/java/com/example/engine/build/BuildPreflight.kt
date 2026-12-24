@@ -218,9 +218,9 @@ object BuildPreflight {
         if (info.productFlavors.isNotEmpty()) {
             issues.add(
                 Issue(
-                    severity = Severity.BLOCK,
-                    code = "PRODUCT_FLAVORS_UNSUPPORTED",
-                    message = "Product flavors are not yet supported on-device: ${info.productFlavors.joinToString(", ")}."
+                    severity = Severity.WARN,
+                    code = "PRODUCT_FLAVORS_DEFAULT_VARIANT",
+                    message = "Product flavors detected (${info.productFlavors.joinToString(", ")}); compiling default/main sourceSet on-device."
                 )
             )
         }
