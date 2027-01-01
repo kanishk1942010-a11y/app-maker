@@ -54,10 +54,10 @@ jobs:
           SRC=zip2apk/$DEST
           if [ -d "$SRC" ]; then
             mkdir -p "$DEST"
-            cp -rn "$SRC/." "$DEST/"
+            cp -rf "$SRC/." "$DEST/"
           fi
-          if [ ! -f "$DEST/LocalBuildEngine.kt" ]; then
-            echo "::error::$DEST/LocalBuildEngine.kt repo me nahi hai. engine/build ki files upload karo."
+          if ! grep -q "fun runCloudGradleBuild" "$DEST/LocalBuildEngine.kt"; then
+            echo "::error::Sahi LocalBuildEngine.kt nahi mili. Nayi file upload karo."
             exit 1
           fi
 
