@@ -188,6 +188,7 @@ jobs:
           Z2A_BUILD_DEPTH: ${{ inputs.build_depth || '0' }}
         run: |
           echo "Build session: id=${Z2A_SESSION_ID:-ci} parent=${Z2A_PARENT_SESSION_ID:-none} depth=${Z2A_BUILD_DEPTH}"
+          exec > >(tee build.log) 2>&1
           if [ "$BUILD_VARIANT" = "debug" ]; then
             ./gradlew --no-daemon --stacktrace :app:assembleDebug
           elif [ "$BUILD_VARIANT" = "release" ]; then
@@ -251,12 +252,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Show error summary (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          [ -f build.log ] || exit 0
+          grep -E "^e: |error:|Execution failed|OutOfMemoryError" build.log | head -50 || true
+          grep -A15 "What went wrong" build.log | head -60 || true
+
       - name: Upload build reports (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-failure-reports
           path: |
+            build.log
             app/build/reports/
             app/build/outputs/logs/
           if-no-files-found: ignore
