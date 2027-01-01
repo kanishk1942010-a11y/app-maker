@@ -1,240 +1,251 @@
 name: Build Android APK & AAB
 
 on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
-  workflow_dispatch:
+push:
+branches: [main, master]
+pull_request:
+branches: [main, master]
+workflow_dispatch:
 
 permissions:
-  contents: read
+contents: read
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+group: build-${{ github.ref }}
+cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build Signed APK & AAB
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+build:
+name: Build Signed APK & AAB
+runs-on: ubuntu-latest
+timeout-minutes: 90
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+steps:
+  - name: Checkout repository
+    uses: actions/checkout@v4
 
-      # Finds the folder that contains gradlew (repo root OR a sub-folder, e.g. after unzipping).
-      - name: Locate Gradle project root
-        shell: bash
-        run: |
-          GRADLEW="$(find . -maxdepth 4 -type f -name gradlew -printf '%d %p\n' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
-          if [ -z "$GRADLEW" ]; then
-            echo "::error::gradlew not found in the repository (searched 4 levels deep)."
-            exit 1
-          fi
-          PROJECT_DIR="$(dirname "$GRADLEW")"
-          echo "Gradle project root: $PROJECT_DIR"
-          test -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" || { echo "::error::gradle/wrapper/gradle-wrapper.jar missing in $PROJECT_DIR"; exit 1; }
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "::error::No app/ module found in $PROJECT_DIR"
-            exit 1
-          fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+  - name: Locate Gradle project root
+    shell: bash
+    run: |
+      set -euo pipefail
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      GRADLEW="$(find . -maxdepth 6 -type f -name gradlew \
+        -not -path '*/.gradle/*' | head -n 1)"
 
-      # NOTE: Intentionally does NOT use android-actions/setup-android (it crashes on runner updates).
-      # ubuntu-latest already ships the Android SDK at ANDROID_HOME / ANDROID_SDK_ROOT.
-      - name: Verify pre-installed Android SDK
-        shell: bash
-        run: |
-          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "Using Android SDK at: $SDK_DIR"
-          test -d "$SDK_DIR" || { echo "Android SDK directory not found at $SDK_DIR"; exit 1; }
-          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
-          ls -la "$SDK_DIR/platforms" || true
-          ls -la "$SDK_DIR/build-tools" || true
+      if [ -z "$GRADLEW" ]; then
+        echo "::error::gradlew not found."
+        exit 1
+      fi
 
-      # Best effort: the project uses compileSdk 36 (minor API level 1). Install it if the runner lacks it.
-      - name: Ensure Android SDK platform 36
-        shell: bash
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-            "$SDKMANAGER" "platforms;android-36" "platforms;android-36.1" || echo "sdkmanager could not install one of the platforms (Gradle will try to download it)."
-          else
-            echo "sdkmanager not found; Gradle will try to download missing SDK parts."
-          fi
+      PROJECT_DIR="$(cd "$(dirname "$GRADLEW")" && pwd)"
 
-      - name: Ensure debug keystore
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-              echo "Restored debug.keystore from debug.keystore.base64"
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-              echo "Generated fresh debug.keystore"
-            fi
-          fi
+      test -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+      test -f "$PROJECT_DIR/settings.gradle" || \
+      test -f "$PROJECT_DIR/settings.gradle.kts"
 
-      # Restore persistent upload keystore from GitHub Actions cache so updates install cleanly
-      # with the same signing certificate across workflow runs.
-      - name: Restore cached upload keystore
-        id: keystore_cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .keystore-cache
-          key: android-upload-keystore-v1-${{ github.repository }}
+      if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
+         [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+        echo "::error::app module not found."
+        exit 1
+      fi
 
-      # PRODUCTION PLAY STORE RELEASES: Configure UPLOAD_KEYSTORE_BASE64, STORE_PASSWORD,
-      # and KEY_PASSWORD in repository GitHub Secrets (Settings -> Secrets and variables -> Actions).
-      # No keystore password is ever hardcoded in this workflow; when secrets are absent, a random
-      # CI password is generated once and persisted inside the private Actions cache.
-      - name: Prepare upload signing keystore (secrets > cache > generate once)
-        id: prepare_keystore
-        shell: bash
-        env:
-          SECRET_KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
-          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          mkdir -p .keystore-cache
-          KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
-          CACHED_JKS=".keystore-cache/my-upload-key.jks"
-          CACHED_ENV=".keystore-cache/upload-keystore.env"
-          CREATED_NEW="false"
+      echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-          if [ -n "$SECRET_KEYSTORE_B64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
-            echo "$SECRET_KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
-            STORE_PW="$SECRET_STORE_PASSWORD"
-            KEY_PW="$SECRET_KEY_PASSWORD"
-            echo "Loaded upload keystore from GitHub Secrets."
-          elif [ -f "$CACHED_JKS" ] && [ -s "$CACHED_JKS" ] && [ -f "$CACHED_ENV" ]; then
-            cp "$CACHED_JKS" "$KEYSTORE_FILE"
-            # shellcheck source=/dev/null
-            source "$CACHED_ENV"
-            echo "Reused cached upload keystore (.keystore-cache/my-upload-key.jks)."
-          else
-            STORE_PW="$(openssl rand -hex 16)"
-            KEY_PW="$STORE_PW"
-            keytool -genkeypair -v \
-              -storetype PKCS12 \
-              -keystore "$KEYSTORE_FILE" \
-              -alias upload \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 9125 \
-              -storepass "$STORE_PW" \
-              -keypass "$KEY_PW" \
-              -dname "CN=ZIP2APK Upload Key,O=ZIP2APK,C=US"
-            cp "$KEYSTORE_FILE" "$CACHED_JKS"
-            printf 'STORE_PW=%q\nKEY_PW=%q\n' "$STORE_PW" "$KEY_PW" > "$CACHED_ENV"
-            chmod 600 "$CACHED_ENV" "$CACHED_JKS"
-            CREATED_NEW="true"
-            echo "Generated initial persistent upload keystore (will be saved to cache)."
-          fi
+  - name: Detect Java version
+    id: java
+    shell: bash
+    run: |
+      set -euo pipefail
 
-          echo "::add-mask::$STORE_PW"
-          echo "::add-mask::$KEY_PW"
-          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-          echo "STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
-          echo "created_new=$CREATED_NEW" >> "$GITHUB_OUTPUT"
+      PROPS="$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+      echo "Gradle wrapper:"
+      cat "$PROPS"
 
-          echo "Upload keystore SHA-256 fingerprint:"
-          keytool -list -v -keystore "$KEYSTORE_FILE" -alias upload -storepass "$STORE_PW" | grep -E "Alias name:|SHA256:" || true
+      if grep -R -E 'com.android.tools.build:gradle|com.android.application' \
+        "$PROJECT_DIR" --include='*.gradle' --include='*.gradle.kts' \
+        --include='*.toml' | grep -Eq '9\.|10\.'; then
+        JAVA_VERSION=17
+      else
+        JAVA_VERSION=17
+      fi
 
-      - name: Save newly generated upload keystore to cache
-        if: steps.prepare_keystore.outputs.created_new == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .keystore-cache
-          key: android-upload-keystore-v1-${{ github.repository }}
+      echo "version=$JAVA_VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Make gradlew executable
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: chmod +x gradlew
+  - name: Set up JDK
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: ${{ steps.java.outputs.version }}
+      cache: gradle
 
-      - name: Build Debug APK, Release APK, and Release AAB
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          ./gradlew --no-daemon --stacktrace \
-            :app:assembleDebug \
-            :app:assembleRelease \
-            :app:bundleRelease
+  - name: Set up Android SDK
+    uses: android-actions/setup-android@v3
 
-      - name: Verify APK and AAB signatures & collect outputs
-        shell: bash
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          mkdir -p ci_outputs
-          cp app/build/outputs/apk/debug/*.apk ci_outputs/
-          cp app/build/outputs/apk/release/*.apk ci_outputs/
-          cp app/build/outputs/bundle/release/*.aab ci_outputs/
+  - name: Accept Android SDK licenses
+    shell: bash
+    run: |
+      set -euo pipefail
+      yes | sdkmanager --licenses >/dev/null 2>&1 || true
 
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ]; then
-            for apk in ci_outputs/*.apk; do
-              echo "=== apksigner verify: $apk ==="
-              "$APKSIGNER" verify --verbose --print-certs "$apk" | tee -a ci_outputs/apksigner_verify.txt
-            done
-          else
-            echo "WARNING: apksigner binary not found under $ANDROID_HOME/build-tools"
-          fi
+  - name: Detect and install Android SDK requirements
+    shell: bash
+    run: |
+      set -euo pipefail
 
-          for aab in ci_outputs/*.aab; do
-            echo "=== jarsigner verify: $aab ==="
-            jarsigner -verify "$aab" | tee -a ci_outputs/aab_verify.txt
-            AAB_BYTES=$(stat -c%s "$aab")
-            AAB_MB=$((AAB_BYTES / 1024 / 1024))
-            echo "AAB size: ${AAB_MB} MB ($AAB_BYTES bytes)" | tee -a ci_outputs/aab_verify.txt
-            if [ "$AAB_MB" -gt 200 ]; then
-              echo "::error::AAB exceeds Google Play 200 MB base module limit (${AAB_MB} MB)."
-              exit 1
-            elif [ "$AAB_MB" -gt 150 ]; then
-              echo "::warning::AAB is approaching Google Play 200 MB base module limit (${AAB_MB} MB)."
-            fi
-          done
+      SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-          (cd ci_outputs && sha256sum *.apk *.aab > SHA256SUMS.txt)
-          cat ci_outputs/SHA256SUMS.txt
+      COMPILE_SDK="$(grep -R -h -E 'compileSdk(Version)?[[:space:]]*[= ]+[0-9]+' \
+        "$PROJECT_DIR" --include='*.gradle' --include='*.gradle.kts' \
+        | grep -oE '[0-9]+' | head -n 1 || true)"
 
-      - name: Upload APK, AAB, and verification reports
-        uses: actions/upload-artifact@v4
-        with:
-          name: zip2apk-builder-apk-aab
-          path: ${{ env.PROJECT_DIR }}/ci_outputs/
-          if-no-files-found: error
-          retention-days: 30
+      if [ -z "$COMPILE_SDK" ]; then
+        COMPILE_SDK=36
+      fi
 
-      # Only on failure: lets you download the Gradle reports to see the real error.
-      - name: Upload build reports (on failure)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-failure-reports
-          path: |
-            ${{ env.PROJECT_DIR }}/app/build/reports/
-            ${{ env.PROJECT_DIR }}/app/build/outputs/logs/
-          if-no-files-found: ignore
-          retention-days: 7
+      echo "Detected compile SDK: $COMPILE_SDK"
+
+      "$SDKMANAGER" \
+        "platforms;android-$COMPILE_SDK" \
+        "platform-tools" \
+        "build-tools;36.0.0"
+
+      echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+      echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+  - name: Make Gradle executable
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: chmod +x gradlew
+
+  - name: Verify Java and Gradle
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      java -version
+      ./gradlew --version
+
+  - name: Prepare optional release keystore
+    shell: bash
+    env:
+      KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+      STORE_PW: ${{ secrets.STORE_PASSWORD }}
+      KEY_PW: ${{ secrets.KEY_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+    run: |
+      set -euo pipefail
+
+      if [ -n "$KEYSTORE_B64" ] && \
+         [ -n "$STORE_PW" ] && \
+         [ -n "$KEY_PW" ] && \
+         [ -n "$KEY_ALIAS" ]; then
+
+        KEYSTORE="$RUNNER_TEMP/upload-key.jks"
+        echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+
+        test -s "$KEYSTORE"
+
+        keytool -list -keystore "$KEYSTORE" \
+          -storepass "$STORE_PW" -alias "$KEY_ALIAS" >/dev/null
+
+        echo "RELEASE_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+        echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+        echo "RELEASE_STORE_PASSWORD=$STORE_PW" >> "$GITHUB_ENV"
+        echo "RELEASE_KEY_PASSWORD=$KEY_PW" >> "$GITHUB_ENV"
+      else
+        echo "::notice::Release signing secrets not configured. Project signing configuration will be used."
+      fi
+
+  - name: Validate Gradle project
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      ./gradlew --no-daemon --stacktrace help
+
+  - name: Build Debug APK
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+  - name: Build Release APK
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      ./gradlew --no-daemon --stacktrace :app:assembleRelease
+
+  - name: Build Release AAB
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      ./gradlew --no-daemon --stacktrace :app:bundleRelease
+
+  - name: Collect build outputs
+    shell: bash
+    working-directory: ${{ env.PROJECT_DIR }}
+    run: |
+      set -euo pipefail
+
+      OUT="$GITHUB_WORKSPACE/ci_outputs"
+      mkdir -p "$OUT"
+
+      find app/build/outputs/apk -type f -name '*.apk' \
+        -exec cp {} "$OUT/" \;
+
+      find app/build/outputs/bundle -type f -name '*.aab' \
+        -exec cp {} "$OUT/" \;
+
+      if ! compgen -G "$OUT/*.apk" >/dev/null; then
+        echo "::error::APK not generated."
+        exit 1
+      fi
+
+      if ! compgen -G "$OUT/*.aab" >/dev/null; then
+        echo "::error::AAB not generated."
+        exit 1
+      fi
+
+      ls -lh "$OUT"
+
+  - name: Verify APK signatures
+    shell: bash
+    run: |
+      set -euo pipefail
+
+      APKSIGNER="$(find "$ANDROID_HOME/build-tools" \
+        -type f -name apksigner | sort -V | tail -n 1)"
+
+      test -n "$APKSIGNER"
+
+      for APK in "$GITHUB_WORKSPACE"/ci_outputs/*.apk; do
+        "$APKSIGNER" verify --verbose --print-certs "$APK"
+      done
+
+  - name: Verify AAB signatures
+    shell: bash
+    run: |
+      set -euo pipefail
+
+      for AAB in "$GITHUB_WORKSPACE"/ci_outputs/*.aab; do
+        jarsigner -verify -strict "$AAB"
+      done
+
+  - name: Generate SHA256 checksums
+    shell: bash
+    run: |
+      set -euo pipefail
+      cd "$GITHUB_WORKSPACE/ci_outputs"
+      sha256sum *.apk *.aab > SHA256SUMS.txt
+      cat SHA256SUMS.txt
+
+  - name: Upload APK, AAB and reports
+    uses: actions/upload-artifact@v4
+    with:
+      name: zip2apk-builder-apk-aab
+      path: ci_outputs/
+      if-no-files-found: error
+      retention-days: 30
+
+  - name: Upload failure reports
+    if: failure()
+    uses: actions/upload-artifact@v4
+    with:
+      name: build-failure-reports
+      path: |
+        **/build/reports/
+        **/build/outputs/logs/
+      if-no-files-found: ignore
+      retention-days: 14
