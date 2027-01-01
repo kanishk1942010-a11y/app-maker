@@ -164,10 +164,12 @@ class PatchFeaturesUnitTest {
     }
 
     @Test
-    fun `flavors block and custom tasks warn`() {
+    fun `flavors and custom tasks warn`() {
         val issues = BuildPreflight.checkFlavorsAndTasks(info(flavors = listOf("free", "paid"), tasks = listOf("myTask")))
-        assertEquals(1, issues.count { it.severity == BuildPreflight.Severity.BLOCK })
-        assertEquals(1, issues.count { it.severity == BuildPreflight.Severity.WARN })
+        assertEquals(0, issues.count { it.severity == BuildPreflight.Severity.BLOCK })
+        assertEquals(2, issues.count { it.severity == BuildPreflight.Severity.WARN })
+        assertTrue(issues.any { it.code == "PRODUCT_FLAVORS_DEFAULT_VARIANT" })
+        assertTrue(issues.any { it.code == "CUSTOM_GRADLE_TASKS_IGNORED" })
     }
 
     @Test

@@ -129,7 +129,7 @@ class DownloadAndSelfSourceRecoveryUnitTest {
     }
 
     @Test
-    fun `builder own source stays failed in strict mode and builds signed recovery apk when auto fallback enabled`() {
+    fun `builder own source routes to real cloud build preparation and never auto-generates recovery apk`() {
         val selfZip = createSelfSourceZip()
         try {
             val strictState = runEngineBuild(
@@ -142,9 +142,12 @@ class DownloadAndSelfSourceRecoveryUnitTest {
                     autoFallbackApkOnError = false
                 )
             )
-            assertTrue("Expected Failed in strict mode, got $strictState", strictState is BuildStatusState.Failed)
-            val failed = strictState as BuildStatusState.Failed
-            assertTrue(failed.errorMessage.contains("ZIP2APK Builder", ignoreCase = true))
+            assertTrue("Expected CloudBuildPrepared (NOT Failed), got $strictState", strictState is BuildStatusState.CloudBuildPrepared)
+            val preparedStrict = strictState as BuildStatusState.CloudBuildPrepared
+            assertTrue(preparedStrict.detectedProject.isBuilderOwnSource)
+            assertNotNull("Expected exported source ZIP path", preparedStrict.exportedSourceZipPath)
+            assertTrue(File(preparedStrict.exportedSourceZipPath!!).isFile)
+            assertTrue("Expected non-empty SHA-256", !preparedStrict.exportedSourceSha256.isNullOrBlank())
 
             val fallbackState = runEngineBuild(
                 displayName = "ZIP2APK-Builder-fixed.zip",
@@ -156,22 +159,19 @@ class DownloadAndSelfSourceRecoveryUnitTest {
                     autoFallbackApkOnError = true
                 )
             )
-            assertTrue("Expected Succeeded recovery APK, got $fallbackState", fallbackState is BuildStatusState.Succeeded)
-            val result = (fallbackState as BuildStatusState.Succeeded).result
-            assertTrue("Expected isRecoveryFallbackApk=true", result.isRecoveryFallbackApk)
-            val apk = result.primaryApk
-            assertNotNull("Expected primaryApk", apk)
-            val apkFile = File(apk!!.filePath)
-            assertTrue("Expected APK on disk", apkFile.isFile)
-            assertTrue("ArtifactVerifier failed", verifier.verifyApk(apkFile).isValid)
-            assertTrue("apksig verify failed", signer.verifySignedApk(apkFile).verified)
-
-            ZipFile(apkFile).use { zip ->
+            assertTrue(
+                "Expected CloudBuildPrepared (never silent Recovery APK), got $fallbackState",
+                fallbackState is BuildStatusState.CloudBuildPrepared
+            )
+            val preparedFallback = fallbackState as BuildStatusState.CloudBuildPrepared
+            assertTrue(preparedFallback.requirements.isBuilderOwnSource)
+            assertTrue(preparedFallback.exportedSourceZipSize > 0L)
+            ZipFile(File(preparedFallback.exportedSourceZipPath!!)).use { zip ->
                 val entries = zip.entries().asSequence().map { it.name }.toList()
-                assertTrue(
-                    "Expected preserved files in assets/source_recovery/, found: ${entries.filter { it.startsWith("assets/") }}",
-                    entries.any { it.startsWith("assets/source_recovery/") }
-                )
+                assertTrue("Expected preserved app/build.gradle.kts", "app/build.gradle.kts" in entries)
+                assertTrue("Expected preserved settings.gradle.kts", "settings.gradle.kts" in entries)
+                assertTrue("Expected workflow file", entries.any { it.startsWith(".github/workflows/") })
+                assertTrue("Expected session metadata", entries.any { it == "zip2apk-build-session.json" })
             }
         } finally {
             selfZip.delete()
@@ -197,6 +197,7 @@ class DownloadAndSelfSourceRecoveryUnitTest {
             assertTrue("Expected Succeeded for forceRecoveryApk, got $state", state is BuildStatusState.Succeeded)
             val result = (state as BuildStatusState.Succeeded).result
             assertTrue(result.isRecoveryFallbackApk)
+            assertTrue(result.buildMode == com.example.model.BuildMode.DIAGNOSTIC_RECOVERY_APK)
             val apkFile = File(result.primaryApk!!.filePath)
             assertTrue(verifier.verifyApk(apkFile).isValid)
             assertTrue(signer.verifySignedApk(apkFile).verified)

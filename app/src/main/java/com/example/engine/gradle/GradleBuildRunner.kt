@@ -23,6 +23,28 @@ class GradleBuildRunner(
         val outputLines: List<String>
     )
 
+    data class LocalGradleCapability(
+        val canRunOnDevice: Boolean,
+        val desktopOnlyReasons: List<String>
+    )
+
+    fun assessOnDeviceCapability(projectInfo: DetectedProjectInfo): LocalGradleCapability {
+        val reasons = mutableListOf<String>()
+        if (projectInfo.artPatchTasks.isNotEmpty()) {
+            reasons.add("Custom ART patch task(s) require desktop Gradle & JDK: ${projectInfo.artPatchTasks.joinToString(", ")}")
+        }
+        if (projectInfo.isBuilderOwnSource && projectInfo.artPatchTasks.isEmpty()) {
+            reasons.add("ZIP2APK Builder self-source build configuration requires desktop Gradle / GitHub Actions.")
+        }
+        if (projectInfo.usesCmakeOrNdk) {
+            reasons.add("Native CMake/NDK tasks require desktop Android SDK + NDK.")
+        }
+        return LocalGradleCapability(
+            canRunOnDevice = reasons.isEmpty(),
+            desktopOnlyReasons = reasons
+        )
+    }
+
     suspend fun executeOfflineBuild(
         projectInfo: DetectedProjectInfo,
         toolchainPaths: LocalToolchainManager.ResolvedToolchainPaths,
@@ -30,9 +52,19 @@ class GradleBuildRunner(
         gradleUserHome: File,
         tasks: List<String>,
         maxHeapMb: Int = 512,
+        sessionId: String? = null,
+        parentSessionId: String? = null,
+        buildDepth: Int = 0,
         onStageHint: (BuildStage, String) -> Unit,
         onLogLine: (String) -> Unit
     ): GradleExecutionResult {
+        val capability = assessOnDeviceCapability(projectInfo)
+        if (!capability.canRunOnDevice) {
+            return failure(
+                "Desktop-only Gradle build required (use Cloud Gradle Build / GitHub Actions): " +
+                    capability.desktopOnlyReasons.joinToString("; ")
+            )
+        }
         val javaExec = toolchainPaths.javaExecutable
             ?: return failure("No executable Android Bionic OpenJDK runtime available.")
         val gradleHome = toolchainPaths.gradleHomeDir
@@ -93,6 +125,13 @@ class GradleBuildRunner(
             "--init-script",
             initScript.absolutePath
         ).apply {
+            if (!sessionId.isNullOrBlank()) {
+                add("-Pzip2apk.sessionId=$sessionId")
+            }
+            if (!parentSessionId.isNullOrBlank()) {
+                add("-Pzip2apk.parentSessionId=$parentSessionId")
+            }
+            add("-Pzip2apk.buildDepth=$buildDepth")
             addAll(tasks)
         }
 

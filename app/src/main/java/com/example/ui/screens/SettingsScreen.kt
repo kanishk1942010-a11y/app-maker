@@ -18,7 +18,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Save
@@ -60,11 +62,19 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onSaveApiKey: (String) -> Unit,
     onClearApiKey: () -> Unit,
+    maskedGitHubToken: String? = null,
+    onSaveGitHubToken: (String) -> Unit = {},
+    onClearGitHubToken: () -> Unit = {},
+    uploadKeyBackup: com.example.engine.signing.LocalSigningKeyManager.UploadKeyBackupInfo? = null,
+    onExportUploadKey: (() -> Unit)? = null,
+    onCopyUploadPassword: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalSemanticColors.current
     var apiKeyInput by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
+    var ghTokenInput by remember { mutableStateOf("") }
+    var showGhToken by remember { mutableStateOf(false) }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -237,6 +247,235 @@ fun SettingsScreen(
                                     Text(stringResource(R.string.clear_key_button))
                                 }
                             }
+                        }
+                    }
+                }
+
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Key,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = stringResource(R.string.github_pat_title),
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(R.string.github_pat_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (maskedGitHubToken != null) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = semantic.success.copy(alpha = 0.12f),
+                                border = BorderStroke(1.dp, semantic.success.copy(alpha = 0.4f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = null,
+                                        tint = semantic.success,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = stringResource(R.string.github_pat_saved_status),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = semantic.success
+                                        )
+                                        Text(
+                                            text = maskedGitHubToken,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.testTag("saved_github_token_preview")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = ghTokenInput,
+                            onValueChange = { ghTokenInput = it },
+                            label = { Text(stringResource(R.string.github_pat_label)) },
+                            placeholder = { Text(stringResource(R.string.github_pat_placeholder)) },
+                            singleLine = true,
+                            visualTransformation = if (showGhToken) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { showGhToken = !showGhToken },
+                                    modifier = Modifier.testTag("toggle_github_token_visibility_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showGhToken) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                        contentDescription = stringResource(R.string.cd_toggle_key_visibility)
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("github_token_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    onSaveGitHubToken(ghTokenInput.trim())
+                                    ghTokenInput = ""
+                                },
+                                enabled = ghTokenInput.trim().isNotEmpty(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("save_github_token_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Save,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.save_key_button))
+                            }
+
+                            if (maskedGitHubToken != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onClearGitHubToken()
+                                        ghTokenInput = ""
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("clear_github_token_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Delete,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.clear_key_button))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card(
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = stringResource(R.string.upload_key_backup_title),
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(R.string.upload_key_backup_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        if (uploadKeyBackup != null) {
+                            Text(
+                                text = "Alias: ${uploadKeyBackup.alias}  ·  Expires: ${uploadKeyBackup.notAfterLabel} (UTC)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "SHA-256: ${uploadKeyBackup.sha256Fingerprint}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (onExportUploadKey != null) {
+                                    Button(
+                                        onClick = onExportUploadKey,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("export_upload_key_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(stringResource(R.string.upload_key_export_button))
+                                    }
+                                }
+                                if (onCopyUploadPassword != null) {
+                                    OutlinedButton(
+                                        onClick = { onCopyUploadPassword(uploadKeyBackup.password) },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("copy_upload_key_password_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(stringResource(R.string.upload_key_copy_password))
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = stringResource(R.string.upload_key_not_created),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

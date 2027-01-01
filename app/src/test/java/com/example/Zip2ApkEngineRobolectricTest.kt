@@ -451,11 +451,11 @@ class Zip2ApkEngineRobolectricTest {
             initFile.delete()
 
             val onlinePluginProject = resolvedProject.copy(
-                appliedPlugins = listOf("com.android.application", "com.google.gms.google-services")
+                appliedPlugins = listOf("com.android.application", "com.google.firebase.crashlytics")
             )
             val pluginBlockedResult = resolver.verifyOfflineDependencies(onlinePluginProject, m2Dir)
             assertFalse(pluginBlockedResult.isResolved)
-            assertTrue(pluginBlockedResult.unsupportedPlugins.contains("com.google.gms.google-services"))
+            assertTrue(pluginBlockedResult.unsupportedPlugins.contains("com.google.firebase.crashlytics"))
 
             // Verify plugin marker POM check (.gradle.plugin-<ver>.pom without JAR)
             val markerDir = File(m2Dir, "org/jetbrains/kotlin/android/org.jetbrains.kotlin.android.gradle.plugin/2.1.0").apply {

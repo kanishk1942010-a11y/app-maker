@@ -753,6 +753,7 @@ class CompilerFixesUnitTest {
                 modules = listOf(":app"),
                 declaredDependencies = listOf(
                     "androidx.compose.runtime:runtime:1.9.0",
+                    "androidx.compose.runtime:runtime:1.6.0",
                     "com.google.firebase:firebase-analytics:22.0.0",
                     "com.google.android.material:material:1.12.0"
                 ),
@@ -762,13 +763,25 @@ class CompilerFixesUnitTest {
 
             val res = com.example.engine.gradle.OfflineDependencyResolver().verifyOfflineDependencies(info, tempDir)
             assertFalse("Unbundled deps must fail resolution", res.isResolved)
-            assertEquals(
-                listOf("androidx.compose.runtime:runtime: requested 1.9.0 -> using bundled 1.7.2"),
-                res.versionSubstitutions
+            assertFalse(
+                "Must NOT silently downgrade runtime:1.9.0 to bundled 1.7.2",
+                res.versionSubstitutions.any { it.contains("requested 1.9.0") }
+            )
+            assertTrue(
+                "Should report missing runtime:1.9.0 instead of downgrading: ${res.missingDependencies}",
+                res.missingDependencies.any { it.contains("androidx.compose.runtime:runtime:1.9.0") }
             )
             assertTrue(res.missingKnownUnbundled.any { it.startsWith("Firebase") })
             assertTrue(res.missingKnownUnbundled.any { it.startsWith("Material Components") })
-            assertTrue(res.summary.contains("version substitution"))
+
+            // Verify same-major upgrade (1.6.0 -> bundled 1.7.2) DOES report substitution
+            val upgradeInfo = info.copy(declaredDependencies = listOf("androidx.compose.runtime:runtime:1.6.0"))
+            val upgradeRes = com.example.engine.gradle.OfflineDependencyResolver().verifyOfflineDependencies(upgradeInfo, tempDir)
+            assertEquals(
+                listOf("androidx.compose.runtime:runtime: requested 1.6.0 -> using bundled 1.7.2"),
+                upgradeRes.versionSubstitutions
+            )
+            assertTrue(upgradeRes.summary.contains("version substitution"))
         } finally {
             tempDir.deleteRecursively()
         }

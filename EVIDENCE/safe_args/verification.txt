@@ -1,0 +1,4 @@
+case=safe_args
+debug_apk=app-debug.apk bytes=16857 sha256=1bd681ff4613bb5323de97584047925631e3f11d1e4680b4d531ca3bc9cb8473 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=26:32:74:74:BF:D1:42:07:84:3F:58:53:1A:0C:25:C9:E1:F4:CC:CE:7D:C6:AB:5F:9B:EB:4A:75:32:0C:F7:53
+release_apk=app-release.apk bytes=12761 sha256=346f6eae41af57b9204e7b58895a8215316fce110f2d1bfe2f91c9f30ced2be3 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=26:32:74:74:BF:D1:42:07:84:3F:58:53:1A:0C:25:C9:E1:F4:CC:CE:7D:C6:AB:5F:9B:EB:4A:75:32:0C:F7:53
+release_aab=app-release.aab bytes=8857 sha256=a2480ce2b7c75f3e8b14945cc8d78e8ac29b7a9a64a58abb9e049ce9797d6046 dexCount=1 jarsigner=exit=0 jar verified.

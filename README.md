@@ -35,4 +35,14 @@ View your app in AI Studio: https://ai.studio/apps/3df1ea60-dbda-44f8-ab97-078da
 - Added old drawables `ic_zip2apk_fg_1797598729194.jpg`, `img_forge_hero_1797598731493.jpg`.
 - Added old-only sources under `app/src/legacy_v1/` (not compiled; see README_LEGACY.md).
 - Old zip's SDK parts 1-4, packs 02-05 and icon parts 1-2 were 0-byte placeholders, so there was nothing to import from them.
-- Not verified by a Gradle build in this environment.
+
+## Phase 2.1 & 2.2 Upgrades (current archive)
+- **Self-source building & recursion safety:** Removed unconditional `BUILDER_SELF_SOURCE` blocking; desktop-only Gradle patch tasks (`ArtPatchTask`, `PatchKotlinCompilerTask`) route cleanly to an optional **GitHub Actions Cloud Gradle Build** (`CloudProjectExporter`, `GitHubActionsCloudBuilder`, `.github/workflows/android-build.yml`) with `BuildRecursionGuard` (unique session IDs, parent tracking, depth limit, duplicate prevention, isolated outputs).
+- **Strict BuildMode separation:** `LOCAL_NATIVE_BUILD`, `CLOUD_GRADLE_BUILD`, `SOURCE_EXPORT_ONLY`, and `DIAGNOSTIC_RECOVERY_APK`. `autoFallbackApkOnError` defaults to `false` so Recovery APKs are never silently substituted for real builds.
+- **Resumable & verified downloads:** `OnlineMavenFetcher` supports HTTP `Range` (`206 Partial Content` / `416`) resumption via `.part` files, sidecar `.sha256`/`.sha1` verification before atomic commit, and free-storage checks.
+- **ZIP security & crash recovery:** `SecureZipProcessor` adds free-storage pre-checks, thread-interruption cancellation inside extraction loops, and `cleanupStaleWorkspaces(...)` invoked at build start.
+- **Deep APK & ELF64 verification:** `ArtifactVerifier.verifyApk` verifies Zip Slip entry hygiene, `dex\n` magic headers, stream decompression of `AndroidManifest.xml`/`resources.arsc`, 64-bit ABI pairing warnings, 16 KB ELF64 `PT_LOAD` alignment (`ElfAlignmentChecker.scanApk`), and SHA-256.
+- **Structured error classification:** `BuildErrorClassifier` extracts `failedTask`, `filePath`, `lineNumber`, and `reason` from Gradle/Kotlin/Java/AAPT2 errors, surfaced directly in `InspectorScreen`.
+- **Backup security rules:** `data_extraction_rules.xml` and `backup_rules.xml` explicitly exclude `security/`, `keystore/`, `online_m2_cache/`, `builds/`, and `repair/`.
+- **See `KNOWN_ISSUES.md`** for exact verified JVM/ART-sim test counts and honest permanent/untested limits (physical Android device launch, live GitHub Actions dispatch, Play Console validation).
+

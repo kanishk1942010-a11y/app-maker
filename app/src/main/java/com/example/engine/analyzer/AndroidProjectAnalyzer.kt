@@ -2,7 +2,10 @@ package com.example.engine.analyzer
 
 import android.util.Xml
 import com.example.engine.gradle.OfflineDependencyResolver
+import com.example.model.BuildCapabilityTier
 import com.example.model.BuildConfigFieldSpec
+import com.example.model.BuildMode
+import com.example.model.BuildRequirementsAssessment
 import com.example.model.DetectedProjectInfo
 import com.example.model.ProjectType
 import org.xmlpull.v1.XmlPullParser
@@ -186,11 +189,39 @@ class AndroidProjectAnalyzer {
         val buildTypes = extractNamedBlockKeys(cleanedAppBuild, "buildTypes")
         val productFlavors = extractNamedBlockKeys(cleanedAppBuild, "productFlavors")
         val annotationProcessors = extractAnnotationProcessors(combinedCleanedBuild, tomlText, appliedPlugins)
-        val customGradleTasks = extractCustomGradleTasks(cleanedAppBuild)
+        val customGradleTasks = extractCustomGradleTasks(
+            (listOf(cleanedRootBuild, cleanedAppBuild) + allModuleCleanedBuilds).joinToString("\n")
+        )
         val unsupportedLibraries = OfflineDependencyResolver.findUnbundledLibraryHints(dependencies)
 
-        val usesViewBinding = Regex("""\bviewBinding\s*=\s*true\b|\bviewBinding\s*\{\s*enable(?:d)?\s*=\s*true""").containsMatchIn(combinedCleanedBuild)
-        val usesDataBinding = Regex("""\bdataBinding\s*=\s*true\b|\bdataBinding\s*\{\s*enable(?:d)?\s*=\s*true""").containsMatchIn(combinedCleanedBuild)
+        val hasRootGradleConfig = settingsFile != null || rootBuildFile != null
+        val hasGradleWrapper = File(projectRoot, "gradlew").isFile || wrapperPropsFile != null
+        val hasGradleWrapperJar = File(projectRoot, "gradle/wrapper/gradle-wrapper.jar").isFile
+        val nativeSoFiles = allFiles.filter {
+            it.extension.equals("so", ignoreCase = true) &&
+                (it.path.contains("${File.separator}jniLibs${File.separator}") ||
+                    it.path.contains("${File.separator}libs${File.separator}"))
+        }
+        val nativeAbisFound = nativeSoFiles.mapNotNull { f ->
+            val parent = f.parentFile?.name
+            parent?.takeIf {
+                it in setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            }
+        }.distinct().sorted()
+        val hasNativeLibraries = nativeSoFiles.isNotEmpty()
+        val hasCmakeLists = allFiles.any { it.name.equals("CMakeLists.txt", ignoreCase = true) }
+        val usesCmakeOrNdk = hasCmakeLists ||
+            Regex("""\bexternalNativeBuild\b|\bndkVersion\b|\bndkBuild\b|\bcmake\s*\{""").containsMatchIn(combinedCleanedBuild)
+
+        val allGradleFiles = (listOfNotNull(rootBuildFile, File(projectRoot, "app/build.gradle.kts"), File(projectRoot, "app/build.gradle")) +
+            allFiles.filter { it.name == "build.gradle.kts" || it.name == "build.gradle" })
+            .distinctBy { it.absolutePath }
+        val ownSourceMarkers = detectBuilderOwnSourceMarkers(allGradleFiles)
+        val isBuilderOwnSource = ownSourceMarkers.isNotEmpty()
+        val artPatchTasks = detectArtPatchTasks(allGradleFiles)
+
+        val usesViewBinding = Regex("""\bviewBinding\s*(?:=\s*|\s+)true\b|\bviewBinding\s*\{\s*enable(?:d)?\s*(?:=\s*|\s+)true""").containsMatchIn(combinedCleanedBuild)
+        val usesDataBinding = Regex("""\bdataBinding\s*(?:=\s*|\s+)true\b|\bdataBinding\s*\{\s*enable(?:d)?\s*(?:=\s*|\s+)true""").containsMatchIn(combinedCleanedBuild)
         val usesParcelize = appliedPlugins.any {
             it == "kotlin-parcelize" || it == "org.jetbrains.kotlin.plugin.parcelize"
         } || Regex("""\bkotlin\s*\(\s*["']parcelize["']\s*\)""").containsMatchIn(combinedCleanedBuild)
@@ -253,7 +284,7 @@ class AndroidProjectAnalyzer {
                 add("ViewBinding enabled (viewBinding = true): generating *Binding classes on-device.")
             }
             if (usesDataBinding) {
-                add("DataBinding enabled (dataBinding = true): offline builder does not generate DataBinding classes.")
+                add("DataBinding enabled (dataBinding = true): generating one-way <layout> *Binding classes on-device (two-way @={} and custom @BindingAdapter require kapt/full Gradle).")
             }
             if (usesParcelize) {
                 add("kotlin-parcelize plugin detected: offline builder does not run the Parcelize compiler plugin.")
@@ -262,7 +293,7 @@ class AndroidProjectAnalyzer {
                 add("kotlinx.serialization plugin detected: offline builder does not run the Serialization compiler plugin.")
             }
             if (usesSafeArgs) {
-                add("Navigation Safe Args plugin detected: offline builder does not generate *Directions / *Args classes.")
+                add("Navigation Safe Args plugin detected: generating *Directions / *Args classes on-device from res/navigation/*.xml.")
             }
             if (usesCoreLibraryDesugaring) {
                 add("Core library desugaring enabled: D8 runs without desugar_jdk_libs; Java 8+/11+ APIs may fail on older Android versions.")
@@ -278,6 +309,72 @@ class AndroidProjectAnalyzer {
                 )
             }
         }
+
+        val desktopOnlyReasons = buildList {
+            if (artPatchTasks.isNotEmpty()) {
+                add("Desktop-only ART bytecode patch task(s) required: ${artPatchTasks.joinToString(", ")}")
+            }
+            if (ownSourceMarkers.isNotEmpty()) {
+                add("ZIP2APK Builder self-source build markers detected (${ownSourceMarkers.joinToString(", ")}) requiring full Gradle compilation")
+            }
+            if (usesCmakeOrNdk) {
+                add("Native CMake/NDK build (externalNativeBuild / CMakeLists.txt) requires desktop Android SDK + NDK")
+            }
+            val hasRealProcessorArtifacts = annotationProcessors.any { !it.startsWith("plugin:") }
+            if (hasRealProcessorArtifacts && kotlinFiles.isNotEmpty()) {
+                add("KSP/kapt annotation processors (${annotationProcessors.filterNot { it.startsWith("plugin:") }.joinToString(", ")}) require full Gradle")
+            }
+            if (usesParcelize) {
+                add("kotlin-parcelize compiler plugin requires full Gradle")
+            }
+            if (usesKotlinSerialization) {
+                add("kotlinx.serialization compiler plugin requires full Gradle")
+            }
+        }
+
+        val capabilityTier = when {
+            !hasGradleProject && manifestFile == null -> BuildCapabilityTier.SOURCE_EXPORT_ONLY
+            desktopOnlyReasons.isNotEmpty() -> BuildCapabilityTier.CLOUD_REQUIRED
+            else -> BuildCapabilityTier.LOCAL_COMPATIBLE
+        }
+
+        val recommendedMode = when (capabilityTier) {
+            BuildCapabilityTier.LOCAL_COMPATIBLE -> BuildMode.LOCAL_NATIVE_BUILD
+            BuildCapabilityTier.CLOUD_REQUIRED -> BuildMode.CLOUD_GRADLE_BUILD
+            BuildCapabilityTier.SOURCE_EXPORT_ONLY -> BuildMode.SOURCE_EXPORT_ONLY
+        }
+
+        val requirementsSummary = when (capabilityTier) {
+            BuildCapabilityTier.LOCAL_COMPATIBLE ->
+                "Compatible with on-device native compilation (${recommendedMode.label})."
+            BuildCapabilityTier.CLOUD_REQUIRED ->
+                "Valid Android project requiring desktop Gradle tooling (${desktopOnlyReasons.size} requirement(s)). Route to ${recommendedMode.label} via GitHub Actions."
+            BuildCapabilityTier.SOURCE_EXPORT_ONLY ->
+                "Incomplete Gradle/Android structure — available for ${recommendedMode.label}."
+        }
+
+        val buildRequirements = BuildRequirementsAssessment(
+            capabilityTier = capabilityTier,
+            recommendedMode = recommendedMode,
+            hasRootGradleConfig = hasRootGradleConfig,
+            hasGradleWrapper = hasGradleWrapper,
+            hasGradleWrapperJar = hasGradleWrapperJar,
+            gradleVersion = gradleWrapperVersion,
+            requiredJdkVersion = jvmTarget ?: "17",
+            agpVersion = agpVersion,
+            kotlinVersion = kotlinPluginVersion,
+            customGradleTasks = customGradleTasks,
+            artPatchTasks = artPatchTasks,
+            requiredDependencies = dependencies,
+            compileSdkRequired = compileSdk,
+            hasNativeLibraries = hasNativeLibraries,
+            nativeAbisFound = nativeAbisFound,
+            usesCmakeOrNdk = usesCmakeOrNdk,
+            desktopOnlyReasons = desktopOnlyReasons,
+            isBuilderOwnSource = isBuilderOwnSource,
+            ownSourceMarkers = ownSourceMarkers,
+            summary = requirementsSummary
+        )
 
         return DetectedProjectInfo(
             projectType = projectType,
@@ -325,18 +422,55 @@ class AndroidProjectAnalyzer {
             usesSafeArgs = usesSafeArgs,
             usesCoreLibraryDesugaring = usesCoreLibraryDesugaring,
             usesMultidex = usesMultidex,
-            isBuilderOwnSource = detectBuilderOwnSource(listOfNotNull(rootBuildFile, File(projectRoot, "app/build.gradle.kts"), File(projectRoot, "app/build.gradle")) + allFiles.filter { it.name == "build.gradle.kts" || it.name == "build.gradle" })
+            isBuilderOwnSource = isBuilderOwnSource,
+            hasRootGradleConfig = hasRootGradleConfig,
+            hasGradleWrapper = hasGradleWrapper,
+            hasGradleWrapperJar = hasGradleWrapperJar,
+            hasNativeLibraries = hasNativeLibraries,
+            nativeAbisFound = nativeAbisFound,
+            usesCmakeOrNdk = usesCmakeOrNdk,
+            artPatchTasks = artPatchTasks,
+            ownSourceMarkers = ownSourceMarkers,
+            buildRequirements = buildRequirements
         )
     }
 
-    private fun detectBuilderOwnSource(gradleFiles: List<File>): Boolean {
+    private fun detectBuilderOwnSourceMarkers(gradleFiles: List<File>): List<String> {
         val markers = listOf("kotlinCompilerRaw", "PatchKotlinCompilerTask", "ArtPatchTask")
-        return gradleFiles.distinctBy { it.absolutePath }.any { f ->
-            f.isFile && runCatching {
+        val found = linkedSetOf<String>()
+        gradleFiles.distinctBy { it.absolutePath }.forEach { f ->
+            if (!f.isFile) return@forEach
+            runCatching {
                 val text = f.readText()
-                markers.any { text.contains(it) }
-            }.getOrDefault(false)
+                markers.forEach { marker ->
+                    if (text.contains(marker)) found.add(marker)
+                }
+            }
         }
+        return found.toList()
+    }
+
+    private fun detectArtPatchTasks(gradleFiles: List<File>): List<String> {
+        val taskMarkers = listOf(
+            "ArtPatchTask",
+            "PatchKotlinCompilerTask",
+            "VerifyArtCompatTask",
+            "WriteRuntimeClasspathCoordsTask",
+            "patchKotlinCompilerForArt",
+            "patchEcjForArt",
+            "verifyArtCompat"
+        )
+        val found = linkedSetOf<String>()
+        gradleFiles.distinctBy { it.absolutePath }.forEach { f ->
+            if (!f.isFile) return@forEach
+            runCatching {
+                val text = f.readText()
+                taskMarkers.forEach { marker ->
+                    if (text.contains(marker)) found.add(marker)
+                }
+            }
+        }
+        return found.toList()
     }
 
     private fun resolveEffectiveProjectRoot(extractedRoot: File): File {

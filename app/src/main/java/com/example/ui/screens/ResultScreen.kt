@@ -159,10 +159,35 @@ fun ResultScreen(
                 val primaryArtifact = buildResult.primaryArtifact!!
                 val primaryApk = buildResult.primaryApk
 
+                val isRecovery = buildResult.isRecoveryFallbackApk || buildResult.buildMode == com.example.model.BuildMode.DIAGNOSTIC_RECOVERY_APK
+                val isCloud = buildResult.buildMode == com.example.model.BuildMode.CLOUD_GRADLE_BUILD
+                val bannerBg = when {
+                    isRecovery -> semantic.warningContainer.copy(alpha = 0.5f)
+                    buildResult.buildMode == com.example.model.BuildMode.SOURCE_EXPORT_ONLY -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                    else -> semantic.successContainer.copy(alpha = 0.45f)
+                }
+                val bannerBorder = when {
+                    isRecovery -> semantic.warning.copy(alpha = 0.75f)
+                    buildResult.buildMode == com.example.model.BuildMode.SOURCE_EXPORT_ONLY -> MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                    else -> semantic.success.copy(alpha = 0.6f)
+                }
+                val bannerTint = when {
+                    isRecovery -> semantic.warning
+                    buildResult.buildMode == com.example.model.BuildMode.SOURCE_EXPORT_ONLY -> MaterialTheme.colorScheme.primary
+                    else -> semantic.success
+                }
+                val bannerTitle = when {
+                    isRecovery -> stringResource(R.string.build_mode_recovery_title)
+                    isCloud -> stringResource(R.string.build_mode_cloud_title)
+                    buildResult.buildMode == com.example.model.BuildMode.SOURCE_EXPORT_ONLY -> buildResult.buildMode.label
+                    else -> stringResource(R.string.build_mode_local_title)
+                }
+
                 Surface(
                     shape = MaterialTheme.shapes.large,
-                    color = semantic.successContainer.copy(alpha = 0.45f),
-                    border = BorderStroke(1.dp, semantic.success.copy(alpha = 0.6f))
+                    color = bannerBg,
+                    border = BorderStroke(1.dp, bannerBorder),
+                    modifier = Modifier.testTag("result_mode_banner")
                 ) {
                     Row(
                         modifier = Modifier
@@ -172,26 +197,54 @@ fun ResultScreen(
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.CheckCircle,
+                            imageVector = if (isRecovery) Icons.Filled.WarningAmber else Icons.Filled.CheckCircle,
                             contentDescription = null,
-                            tint = semantic.success,
+                            tint = bannerTint,
                             modifier = Modifier.size(36.dp)
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
-                                text = if (buildResult.isRecoveryFallbackApk) {
-                                    "Diagnostic APK Created"
-                                } else {
-                                    "Build Completed Offline"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = semantic.success
+                                text = "[${buildResult.buildMode.label}]",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = bannerTint,
+                                modifier = Modifier.testTag("result_build_mode_badge")
                             )
                             Text(
-                                text = "Compiled from ${buildResult.sourceZipName} in ${buildResult.buildDurationMs / 1000.0}s",
+                                text = bannerTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = bannerTint
+                            )
+                            Text(
+                                text = "From ${buildResult.sourceZipName} in ${buildResult.buildDurationMs / 1000.0}s",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            buildResult.sessionId?.let { sid ->
+                                Text(
+                                    text = "Session: $sid (depth ${buildResult.buildDepth})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (isCloud) {
+                                buildResult.cloudRunId?.let { rid ->
+                                    Text(
+                                        text = "GitHub Actions Run #$rid" + (buildResult.cloudArtifactName?.let { " • $it" } ?: ""),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                buildResult.verifiedPackageName?.let { pkg ->
+                                    Text(
+                                        text = "Verified APK: $pkg v${buildResult.verifiedVersionName ?: "?"} (${buildResult.verifiedVersionCode ?: "?"})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = bannerTint
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -527,6 +580,33 @@ fun ResultScreen(
                                         .fillMaxWidth()
                                         .padding(10.dp)
                                 )
+                            }
+                        }
+                        if (buildResult.playConsoleNotes.isNotEmpty()) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = semantic.warningContainer.copy(alpha = 0.35f),
+                                border = BorderStroke(1.dp, semantic.warning.copy(alpha = 0.55f))
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "Play Console Checks (${buildResult.playConsoleNotes.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = semantic.warning
+                                    )
+                                    buildResult.playConsoleNotes.forEach { note ->
+                                        Text(
+                                            text = "• $note",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = semantic.warning
+                                        )
+                                    }
+                                }
                             }
                         }
                         if (buildResult.versionSubstitutions.isNotEmpty() || buildResult.dependencyWarnings.isNotEmpty()) {

@@ -1,0 +1,4 @@
+case=multimodule_flavors
+debug_apk=app-debug.apk bytes=12761 sha256=256d440419a6f090b477e5ea14d03f5c396b6a66a58a63f81b9a98243161e474 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=9D:81:02:7F:4A:28:D8:51:92:5D:61:6D:5F:77:12:B4:E9:F5:A6:91:2A:91:F3:4C:CF:EF:25:89:E3:F4:A3:A8
+release_apk=app-release.apk bytes=12761 sha256=b04d1bdde5fb8cc9ec0af63c321a09e9aad146374c1c05460ac5c2450e994c32 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=9D:81:02:7F:4A:28:D8:51:92:5D:61:6D:5F:77:12:B4:E9:F5:A6:91:2A:91:F3:4C:CF:EF:25:89:E3:F4:A3:A8
+release_aab=app-release.aab bytes=7647 sha256=2c83cc5dd97c9d077d012eeb0c77015626ea6cf2dd2d544c8a6dc3021a88e068 dexCount=1 jarsigner=exit=0 jar verified.

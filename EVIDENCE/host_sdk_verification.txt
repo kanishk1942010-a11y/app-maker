@@ -1,0 +1,176 @@
+=== zip2apk/EVIDENCE/safe_args ===
+case=safe_args
+debug_apk=app-debug.apk bytes=16857 sha256=c40099a2674b2e5c0f6d589a7297ec179774d9ff5ede1018473d25ec537dffd3 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=B8:3C:4A:6A:C6:F7:96:BD:F3:BE:AE:56:9F:23:55:AE:90:5B:14:02:9E:EF:B0:48:A7:9F:1C:5C:76:7C:BA:24
+release_apk=app-release.apk bytes=12761 sha256=04b2b87b6fcce9d7948482e1398d0fa812547e4ab9ad982c1e81c00f504d9d14 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=B8:3C:4A:6A:C6:F7:96:BD:F3:BE:AE:56:9F:23:55:AE:90:5B:14:02:9E:EF:B0:48:A7:9F:1C:5C:76:7C:BA:24
+release_aab=app-release.aab bytes=8853 sha256=250120b23ab1aab1f4df8cdc729b0ddbf8fba08bb660c43c889c86b929020051 dexCount=1 jarsigner=exit=0 jar verified.
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Signer #1 certificate SHA-256 digest: b83c4a6ac6f796bdf3beae569f2355ae905b14029eefb048a79f1c5c767cba24
+package: name='com.demo.safeargs' versionCode='1' versionName='1.0.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+=== zip2apk/EVIDENCE/databinding ===
+case=databinding
+debug_apk=app-debug.apk bytes=16860 sha256=0cef5371438e0a05d021eacd2c23d388b45f70254f7b544e1155368e0d21d42f dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=49:C2:85:0F:2D:FB:66:F9:66:64:FA:44:DE:61:F2:49:17:00:A0:9C:3C:3B:D3:E3:8C:6F:50:9C:E1:7C:54:76
+release_apk=app-release.apk bytes=12764 sha256=2f7ff7b9a4140b6a8f797a792589475587be205852c87f4d4110b5b288b77857 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=49:C2:85:0F:2D:FB:66:F9:66:64:FA:44:DE:61:F2:49:17:00:A0:9C:3C:3B:D3:E3:8C:6F:50:9C:E1:7C:54:76
+release_aab=app-release.aab bytes=8796 sha256=8f5b717c8ade052bef8ce0703ea5a4493906088d4913b68d65541b39f119f947 dexCount=1 jarsigner=exit=0 jar verified.
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Signer #1 certificate SHA-256 digest: 49c2850f2dfb66f96664fa44de61f2491700a09c3c3bd3e38c6f509ce17c5476
+package: name='com.demo.databinding' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+=== zip2apk/EVIDENCE/java_db_safeargs ===
+case=java_db_safeargs
+debug_apk=app-debug.apk bytes=16930 sha256=f22a642508f761422cc3ea4648e8bd56a3b0379615a0ef2c2f6b972b23ca0aff dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=76:43:48:0F:C3:30:4A:46:2F:F1:72:96:4A:1A:79:1C:EB:8A:68:21:D2:91:69:94:FE:82:E0:8F:72:23:3E:16
+release_apk=app-release.apk bytes=12834 sha256=aa208a48482dcc9727ec09f03f4e7dbba2016748ba05185a61525cc2b0cb7076 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=76:43:48:0F:C3:30:4A:46:2F:F1:72:96:4A:1A:79:1C:EB:8A:68:21:D2:91:69:94:FE:82:E0:8F:72:23:3E:16
+release_aab=app-release.aab bytes=7690 sha256=09709dc30ac3fab02ec3506a029f18e6b8d2360d19efabeb823e127dc4e3f6e3 dexCount=1 jarsigner=exit=0 jar verified.
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Signer #1 certificate SHA-256 digest: 7643480fc3304a462ff172964a1a791ceb8a6821d2916994fe82e08f72233e16
+package: name='com.demo.javadbsa' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+=== zip2apk/EVIDENCE/multimodule_flavors ===
+case=multimodule_flavors
+debug_apk=app-debug.apk bytes=12761 sha256=d576f9ef08e1881202c5cf8e0bb3a3cd762736cd66da2b0deeb63f43708b58ce dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=0F:8D:8F:9A:0E:E6:79:C2:22:A4:41:D6:EB:7C:25:A7:19:B8:CF:68:D7:F6:C6:92:9D:34:87:E0:0A:2B:8C:68
+release_apk=app-release.apk bytes=12761 sha256=4320f187a44563d9176544f55e405a08fb17ced643f0ee667694f7ac21402536 dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=0F:8D:8F:9A:0E:E6:79:C2:22:A4:41:D6:EB:7C:25:A7:19:B8:CF:68:D7:F6:C6:92:9D:34:87:E0:0A:2B:8C:68
+release_aab=app-release.aab bytes=7649 sha256=258242f426edb6a87524de8350a6c1448fcf468d0881ce979078f3e95e008933 dexCount=1 jarsigner=exit=0 jar verified.
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Signer #1 certificate SHA-256 digest: 0f8d8f9a0ee679c222a441d6eb7c25a719b8cf68d7f6c6929d3487e00a2b8c68
+package: name='com.demo.multimod' versionCode='2' versionName='2.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+
+=== Extended E2E Verification (parcelize, databinding_twoway, native_so) ===
+
+--- parcelize ---
+case=parcelize
+debug_apk=app-debug.apk bytes=16783 sha256=f9444d9af193e1d8a76e4151e1e4fee3d5f237c090945dc9a254baf1e8420fea dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=91:A4:F1:BF:F5:30:94:25:82:83:D1:E8:9F:F6:3A:B9:22:01:D3:1D:15:70:AF:4E:BA:40:43:C5:5D:53:F7:4B
+release_apk=app-release.apk bytes=16783 sha256=829ed91967034718dc31c95fc9181d2d4ab98fc841861b6d1d29e7cbedef543b dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=91:A4:F1:BF:F5:30:94:25:82:83:D1:E8:9F:F6:3A:B9:22:01:D3:1D:15:70:AF:4E:BA:40:43:C5:5D:53:F7:4B
+release_aab=app-release.aab bytes=9877 sha256=c1d91512b75603a0660a9add3035ea1b312ac8846616c4a8cedadd29a0a8a605 dexCount=1 jarsigner=exit=0 jar verified.
+[parcelize/app-debug.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: 91a4f1bff53094258283d1e89ff63ab92201d31d1570af4eba4043c55d53f74b
+[parcelize/app-debug.apk aapt2 badging]
+package: name='com.demo.parcelize' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'ParcelizeDemo'
+[parcelize/app-release.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: 91a4f1bff53094258283d1e89ff63ab92201d31d1570af4eba4043c55d53f74b
+[parcelize/app-release.apk aapt2 badging]
+package: name='com.demo.parcelize' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'ParcelizeDemo'
+
+--- databinding_twoway ---
+case=databinding_twoway
+debug_apk=app-debug.apk bytes=16857 sha256=8090b41c98c24081ec690af8d7a77417e47d694685b48ab9a16230fe63b7cecf dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=66:B7:05:ED:C1:F2:52:59:60:B1:4A:24:00:1E:43:9A:6D:AA:73:DB:DB:3A:EA:F7:55:04:17:F4:9C:F3:5E:8A
+release_apk=app-release.apk bytes=12761 sha256=d4da5f34e53788497d382297b37eade730c01b50acdad05e5f6c54a8e0c9d5ab dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=66:B7:05:ED:C1:F2:52:59:60:B1:4A:24:00:1E:43:9A:6D:AA:73:DB:DB:3A:EA:F7:55:04:17:F4:9C:F3:5E:8A
+release_aab=app-release.aab bytes=9493 sha256=7c0f122d81e8725dba25fa56de8521772541abda697ace566e8c6ae08c59e2b2 dexCount=1 jarsigner=exit=0 jar verified.
+[databinding_twoway/app-debug.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: 66b705edc1f2525960b14a24001e439a6daa73dbdb3aeaf7550417f49cf35e8a
+[databinding_twoway/app-debug.apk aapt2 badging]
+package: name='com.demo.twoway' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'TwoWayDbDemo'
+[databinding_twoway/app-release.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: 66b705edc1f2525960b14a24001e439a6daa73dbdb3aeaf7550417f49cf35e8a
+[databinding_twoway/app-release.apk aapt2 badging]
+package: name='com.demo.twoway' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'TwoWayDbDemo'
+
+--- native_so ---
+case=native_so
+debug_apk=app-debug.apk bytes=41496 sha256=22783d249f424e2ef64df022ccc9d5ca76d29e2852409039c3ffa5cec31fd51e dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=C2:EB:C2:40:DD:89:EC:CA:83:D2:64:E5:8B:AD:74:9E:48:6F:F8:C8:E2:8D:FA:4F:9F:E5:95:92:76:9E:90:0D
+release_apk=app-release.apk bytes=41496 sha256=6d2d1eb807ff1e5a76510a39becf47d6dec3b31e8ffc016caaeea91fa57d633a dexCount=1 sig=Verified APK Signature Scheme (v2+v3) cert=C2:EB:C2:40:DD:89:EC:CA:83:D2:64:E5:8B:AD:74:9E:48:6F:F8:C8:E2:8D:FA:4F:9F:E5:95:92:76:9E:90:0D
+release_aab=app-release.aab bytes=7385 sha256=e137c000642c3236f27441d7475ad64052033f8ef07697124de559251e443729 dexCount=1 jarsigner=exit=0 jar verified.
+[native_so/app-debug.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: c2ebc240dd89ecca83d264e58bad749e486ff8c8e28dfa4f9fe59592769e900d
+[native_so/app-debug.apk aapt2 badging]
+package: name='com.demo.nativeso' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'NativeSoDemo'
+[native_so/app-release.apk apksigner]
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): true
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=ZIP2APK Local Upload Signer
+Signer #1 certificate SHA-256 digest: c2ebc240dd89ecca83d264e58bad749e486ff8c8e28dfa4f9fe59592769e900d
+[native_so/app-release.apk aapt2 badging]
+package: name='com.demo.nativeso' versionCode='1' versionName='1.0' platformBuildVersionName='16' platformBuildVersionCode='36' compileSdkVersion='36' compileSdkVersionCodename='16'
+minSdkVersion:'24'
+targetSdkVersion:'36'
+application-label:'NativeSoDemo'

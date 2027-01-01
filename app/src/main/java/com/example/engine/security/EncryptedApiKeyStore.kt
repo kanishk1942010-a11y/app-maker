@@ -19,12 +19,16 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class EncryptedApiKeyStore(
     private val storageFile: File,
-    private val secretKeyProvider: () -> SecretKey = { getOrCreateAndroidKeystoreKey() }
+    private val secretKeyProvider: () -> SecretKey = { getOrCreateAndroidKeystoreKey(DEFAULT_KEY_ALIAS) }
 ) {
 
-    constructor(context: Context) : this(
-        storageFile = File(context.filesDir, "security/gemini_api_key.enc"),
-        secretKeyProvider = { getOrCreateAndroidKeystoreKey() }
+    constructor(
+        context: Context,
+        fileName: String = "gemini_api_key.enc",
+        keyAlias: String = DEFAULT_KEY_ALIAS
+    ) : this(
+        storageFile = File(context.filesDir, "security/$fileName"),
+        secretKeyProvider = { getOrCreateAndroidKeystoreKey(keyAlias) }
     )
 
     fun saveApiKey(rawKey: String) {
@@ -85,10 +89,18 @@ class EncryptedApiKeyStore(
 
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-        private const val KEY_ALIAS = "zip2apk_gemini_api_key_v1"
+        private const val DEFAULT_KEY_ALIAS = "zip2apk_gemini_api_key_v1"
+        const val GITHUB_TOKEN_KEY_ALIAS = "zip2apk_github_pat_v1"
+        const val GITHUB_TOKEN_FILE_NAME = "github_pat.enc"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_LENGTH_BYTES = 12
         private const val GCM_TAG_LENGTH_BITS = 128
+
+        fun forGitHubToken(context: Context): EncryptedApiKeyStore = EncryptedApiKeyStore(
+            context = context,
+            fileName = GITHUB_TOKEN_FILE_NAME,
+            keyAlias = GITHUB_TOKEN_KEY_ALIAS
+        )
 
         fun maskApiKey(key: String): String {
             val trimmed = key.trim()
@@ -96,9 +108,9 @@ class EncryptedApiKeyStore(
             return "${trimmed.take(4)}••••••••${trimmed.takeLast(4)}"
         }
 
-        private fun getOrCreateAndroidKeystoreKey(): SecretKey {
+        private fun getOrCreateAndroidKeystoreKey(alias: String): SecretKey {
             val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            val existing = keyStore.getKey(alias, null) as? SecretKey
             if (existing != null) return existing
 
             val keyGenerator = KeyGenerator.getInstance(
@@ -106,7 +118,7 @@ class EncryptedApiKeyStore(
                 KEYSTORE_PROVIDER
             )
             val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

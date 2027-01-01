@@ -7,4 +7,5 @@ object Routes {
     const val ROUTE_SETTINGS = "settings"
     const val ROUTE_HISTORY = "history"
     const val ROUTE_STUDIO = "studio"
+    const val ROUTE_INSPECTOR = "inspector"
 }

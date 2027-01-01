@@ -1,0 +1,6 @@
+KSP/Room/Hilt: tier=CLOUD_REQUIRED, issues=[ANNOTATION_PROCESSING_UNSUPPORTED:BLOCK]
+CMake/NDK: usesCmakeOrNdk=true, tier=CLOUD_REQUIRED, reasons=[Native CMake/NDK build (externalNativeBuild / CMakeLists.txt) requires desktop Android SDK + NDK]
+Parcelize/Serialization: issues=[PARCELIZE_UNSUPPORTED:BLOCK, KOTLIN_SERIALIZATION_UNSUPPORTED:BLOCK]
+DataBinding+ViewBinding+SafeArgs(Groovy): tier=LOCAL_COMPATIBLE, requiresCloud=false
+ELF 16KB check: 4KB=4096 (<16384), 16KB=16384 (>=16384)
+Self-source detection: isBuilderOwnSource=true, markers=[kotlinCompilerRaw, ArtPatchTask], artPatchTasks=[ArtPatchTask, VerifyArtCompatTask, WriteRuntimeClasspathCoordsTask, patchKotlinCompilerForArt, patchEcjForArt, verifyArtCompat], tier=CLOUD_REQUIRED

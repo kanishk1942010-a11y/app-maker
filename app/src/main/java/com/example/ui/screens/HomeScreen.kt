@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FolderZip
@@ -121,6 +122,7 @@ fun HomeScreen(
     onOpenSettingsClick: () -> Unit = {},
     onOpenHistoryClick: () -> Unit = {},
     onOpenStudioClick: () -> Unit = {},
+    onOpenInspectorClick: () -> Unit = {},
     onUpdateUniversalConfig: ((com.example.model.UniversalAppConfig) -> com.example.model.UniversalAppConfig) -> Unit = {},
     onPickCustomIconClick: () -> Unit = {},
     onClearCustomIconClick: () -> Unit = {},
@@ -129,6 +131,8 @@ fun HomeScreen(
     onCopyFullLogClick: (String) -> Unit = {},
     onBuildRecoveryApkClick: () -> Unit = {},
     onQuickDownloadClick: (com.example.model.BuildArtifact) -> Unit = {},
+    onStartCloudBuildClick: (com.example.model.CloudBuildConfig) -> Unit = {},
+    onExportCloudSourceClick: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -173,7 +177,8 @@ fun HomeScreen(
                     onOpenDiagnosticsClick = onOpenDiagnosticsClick,
                     onOpenSettingsClick = onOpenSettingsClick,
                     onOpenHistoryClick = onOpenHistoryClick,
-                    onOpenStudioClick = onOpenStudioClick
+                    onOpenStudioClick = onOpenStudioClick,
+                    onOpenInspectorClick = onOpenInspectorClick
                 )
 
                 ZipSelectionCard(
@@ -272,7 +277,9 @@ fun HomeScreen(
                     onOpenDiffDialog = { showDiffDialog = true },
                     onExportFixedZipClick = onExportFixedZipClick,
                     canBuildRecoveryApk = uiState.selectedZip != null && !uiState.isBuilding,
-                    onBuildRecoveryApkClick = onBuildRecoveryApkClick
+                    onBuildRecoveryApkClick = onBuildRecoveryApkClick,
+                    onStartCloudBuildClick = onStartCloudBuildClick,
+                    onExportCloudSourceClick = onExportCloudSourceClick
                 )
 
                 ResultSummarySection(
@@ -345,7 +352,8 @@ private fun HeaderSection(
     onOpenDiagnosticsClick: () -> Unit,
     onOpenSettingsClick: () -> Unit,
     onOpenHistoryClick: () -> Unit,
-    onOpenStudioClick: () -> Unit
+    onOpenStudioClick: () -> Unit,
+    onOpenInspectorClick: () -> Unit
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -416,6 +424,9 @@ private fun HeaderSection(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                IconButton(onClick = onOpenInspectorClick) {
+                    Icon(Icons.Filled.Search, contentDescription = "Inspector", tint = MaterialTheme.colorScheme.primary)
+                }
                 IconButton(
                     onClick = onOpenStudioClick,
                     modifier = Modifier.testTag("studio_button")
@@ -1099,7 +1110,9 @@ private fun BuildStatusSection(
     onOpenDiffDialog: () -> Unit = {},
     onExportFixedZipClick: () -> Unit = {},
     canBuildRecoveryApk: Boolean = false,
-    onBuildRecoveryApkClick: () -> Unit = {}
+    onBuildRecoveryApkClick: () -> Unit = {},
+    onStartCloudBuildClick: (com.example.model.CloudBuildConfig) -> Unit = {},
+    onExportCloudSourceClick: (String) -> Unit = {}
 ) {
     val semantic = LocalSemanticColors.current
     var showLogs by remember { mutableStateOf(false) }
@@ -1115,8 +1128,13 @@ private fun BuildStatusSection(
         is BuildStatusState.Running -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f) to MaterialTheme.colorScheme.surface
         is BuildStatusState.Blocked -> semantic.warning.copy(alpha = 0.7f) to semantic.warningContainer.copy(alpha = 0.35f)
         is BuildStatusState.NeedsInternet -> MaterialTheme.colorScheme.primary.copy(alpha = 0.7f) to MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        is BuildStatusState.CloudBuildPrepared -> MaterialTheme.colorScheme.primary.copy(alpha = 0.8f) to MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.26f)
         is BuildStatusState.Failed -> MaterialTheme.colorScheme.error.copy(alpha = 0.7f) to MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
-        is BuildStatusState.Succeeded -> semantic.success.copy(alpha = 0.7f) to semantic.successContainer.copy(alpha = 0.35f)
+        is BuildStatusState.Succeeded -> if (statusState.result.isRecoveryFallbackApk) {
+            semantic.warning.copy(alpha = 0.75f) to semantic.warningContainer.copy(alpha = 0.35f)
+        } else {
+            semantic.success.copy(alpha = 0.7f) to semantic.successContainer.copy(alpha = 0.35f)
+        }
     }
 
     Card(
@@ -1144,16 +1162,18 @@ private fun BuildStatusSection(
                         imageVector = when (statusState) {
                             is BuildStatusState.Blocked -> Icons.Filled.Warning
                             is BuildStatusState.NeedsInternet -> if (statusState.isInternetCurrentlyOn) Icons.Filled.Wifi else Icons.Filled.WifiOff
+                            is BuildStatusState.CloudBuildPrepared -> Icons.Filled.CloudDownload
                             is BuildStatusState.Failed -> Icons.Filled.Error
-                            is BuildStatusState.Succeeded -> Icons.Filled.CheckCircle
+                            is BuildStatusState.Succeeded -> if (statusState.result.isRecoveryFallbackApk) Icons.Filled.Warning else Icons.Filled.CheckCircle
                             else -> Icons.Filled.Info
                         },
                         contentDescription = null,
                         tint = when (statusState) {
                             is BuildStatusState.Blocked -> semantic.warning
                             is BuildStatusState.NeedsInternet -> MaterialTheme.colorScheme.primary
+                            is BuildStatusState.CloudBuildPrepared -> MaterialTheme.colorScheme.primary
                             is BuildStatusState.Failed -> MaterialTheme.colorScheme.error
-                            is BuildStatusState.Succeeded -> semantic.success
+                            is BuildStatusState.Succeeded -> if (statusState.result.isRecoveryFallbackApk) semantic.warning else semantic.success
                             else -> MaterialTheme.colorScheme.secondary
                         },
                         modifier = Modifier.size(18.dp)
@@ -1557,16 +1577,274 @@ private fun BuildStatusSection(
                         )
                     }
                 }
+                is BuildStatusState.CloudBuildPrepared -> {
+                    var owner by remember(statusState.sessionContext.sessionId, statusState.cloudConfig.owner) {
+                        mutableStateOf(statusState.cloudConfig.owner)
+                    }
+                    var repo by remember(statusState.sessionContext.sessionId, statusState.cloudConfig.repo) {
+                        mutableStateOf(statusState.cloudConfig.repo)
+                    }
+                    var branch by remember(statusState.sessionContext.sessionId, statusState.cloudConfig.branch) {
+                        mutableStateOf(statusState.cloudConfig.branch.ifBlank { "main" })
+                    }
+                    var workflow by remember(statusState.sessionContext.sessionId, statusState.cloudConfig.workflowFile) {
+                        mutableStateOf(statusState.cloudConfig.workflowFile.ifBlank { "android-build.yml" })
+                    }
+                    var variant by remember(statusState.sessionContext.sessionId, statusState.cloudConfig.buildVariant) {
+                        mutableStateOf(statusState.cloudConfig.buildVariant.ifBlank { "debug" })
+                    }
+
+                    InfoBadge(label = "CLOUD GRADLE BUILD • Session ${statusState.sessionContext.sessionId} (depth ${statusState.sessionContext.depth}/${statusState.sessionContext.maxDepth})")
+                    Text(
+                        text = statusState.headline,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("cloud_build_prepared_headline")
+                    )
+                    Text(
+                        text = statusState.explanation,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Build Requirements Assessment",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = statusState.requirements.summary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = "Wrapper: ${if (statusState.requirements.hasGradleWrapper) "Yes" else "No"} • " +
+                                    "JDK: ${statusState.requirements.requiredJdkVersion ?: "default"} • " +
+                                    "AGP: ${statusState.requirements.agpVersion ?: "n/a"} • " +
+                                    "Kotlin: ${statusState.requirements.kotlinVersion ?: "n/a"} • " +
+                                    "SDK: ${statusState.requirements.compileSdkRequired ?: "n/a"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (statusState.requirements.artPatchTasks.isNotEmpty()) {
+                                Text(
+                                    text = "ART patch tasks: ${statusState.requirements.artPatchTasks.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantic.warning
+                                )
+                            }
+                            if (statusState.requirements.desktopOnlyReasons.isNotEmpty()) {
+                                statusState.requirements.desktopOnlyReasons.take(4).forEach { reason ->
+                                    Text(
+                                        text = "• $reason",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = owner,
+                            onValueChange = { owner = it },
+                            label = { Text(stringResource(R.string.cloud_build_owner_label)) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cloud_owner_input")
+                        )
+                        OutlinedTextField(
+                            value = repo,
+                            onValueChange = { repo = it },
+                            label = { Text(stringResource(R.string.cloud_build_repo_label)) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cloud_repo_input")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = branch,
+                            onValueChange = { branch = it },
+                            label = { Text(stringResource(R.string.cloud_build_branch_label)) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cloud_branch_input")
+                        )
+                        OutlinedTextField(
+                            value = workflow,
+                            onValueChange = { workflow = it },
+                            label = { Text(stringResource(R.string.cloud_build_workflow_label)) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("cloud_workflow_input")
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = variant,
+                        onValueChange = { variant = it },
+                        label = { Text(stringResource(R.string.cloud_build_variant_label)) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("cloud_variant_input")
+                    )
+
+                    if (!statusState.hasGitHubToken) {
+                        Text(
+                            text = stringResource(R.string.cloud_build_token_missing_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.warning
+                        )
+                    }
+
+                    statusState.cloudSnapshot?.let { snap ->
+                        Text(
+                            text = buildString {
+                                append("Status: ${snap.status.ifBlank { "pending" }}")
+                                snap.conclusion?.let { append(" ($it)") }
+                                snap.runId?.let { append(" • Run #$it") }
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    statusState.cloudError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("cloud_build_error_text")
+                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            onStartCloudBuildClick(
+                                com.example.model.CloudBuildConfig(
+                                    owner = owner.trim(),
+                                    repo = repo.trim(),
+                                    branch = branch.trim().ifBlank { "main" },
+                                    workflowFile = workflow.trim().ifBlank { "android-build.yml" },
+                                    buildVariant = variant.trim().ifBlank { "debug" }
+                                )
+                            )
+                        },
+                        enabled = !statusState.isCloudRunning && statusState.hasGitHubToken && owner.isNotBlank() && repo.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("start_cloud_build_button")
+                    ) {
+                        if (statusState.isCloudRunning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.cloud_build_running_label))
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.cloud_build_start_button))
+                        }
+                    }
+
+                    statusState.exportedSourceZipPath?.let { path ->
+                        OutlinedButton(
+                            onClick = { onExportCloudSourceClick(path) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("export_cloud_source_zip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FolderZip,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${stringResource(R.string.cloud_build_export_source_button)} (${formatBytes(statusState.exportedSourceZipSize)})",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        statusState.exportedSourceSha256?.let { sha ->
+                            Text(
+                                text = "Source ZIP SHA-256: ${sha.take(24)}… • Workflow: ${statusState.workflowFilePath}",
+                                fontFamily = JetBrainsMonoFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (canBuildRecoveryApk && !statusState.isCloudRunning) {
+                        TextButton(
+                            onClick = onBuildRecoveryApkClick,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("cloud_fallback_recovery_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = semantic.warning,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.cloud_build_recovery_warning_button),
+                                color = semantic.warning
+                            )
+                        }
+                    }
+                }
                 is BuildStatusState.Succeeded -> {
                     val outputLabels = buildList {
                         if (statusState.result.debugApk != null) add("Debug APK")
                         if (statusState.result.releaseApk != null) add("Release APK")
                         if (statusState.result.releaseAab != null) add("Release AAB")
                     }.joinToString(", ")
+                    val modeText = "[${statusState.result.buildMode.label}]"
                     Text(
-                        text = "Built and signed on-device: $outputLabels.",
+                        text = if (statusState.result.isRecoveryFallbackApk) {
+                            "$modeText Diagnostic Recovery APK created (NOT actual app): $outputLabels."
+                        } else {
+                            "$modeText Built and verified: $outputLabels."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = semantic.success
+                        color = if (statusState.result.isRecoveryFallbackApk) semantic.warning else semantic.success
                     )
                     statusState.result.releaseDexFallbackWarning?.let { warn ->
                         Text(
@@ -1803,6 +2081,7 @@ private fun ResultSummarySection(
                         )
                         Text(
                             text = buildString {
+                                append("[${result.buildMode.badge}] ")
                                 append(formatBytes(primary.sizeBytes))
                                 append(" • ")
                                 append(if (primary.isSigned) "Signed" else "Unsigned")

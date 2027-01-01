@@ -30,7 +30,7 @@ class LocalToolchainManager(
     private val nativeLibDirOverride: File? = null
 ) {
     companion object {
-        const val BUNDLED_PACK_VERSION = "2026.12.6-embedded"
+        const val BUNDLED_PACK_VERSION = "2026.12.9-embedded"
 
         val CORE_COMPONENT_IDS = setOf(
             "jdk",

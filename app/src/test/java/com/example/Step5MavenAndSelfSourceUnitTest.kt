@@ -96,12 +96,13 @@ class Step5MavenAndSelfSourceUnitTest {
 
                 val issues = BuildPreflight.checkBuilderOwnSource(info)
                 assertEquals(1, issues.size)
-                assertEquals(BuildPreflight.Severity.BLOCK, issues.single().severity)
-                assertEquals("BUILDER_SELF_SOURCE", issues.single().code)
-                assertEquals(
-                    "Ye ZIP2APK Builder ka apna source hai, isko phone par build nahi kiya ja sakta. GitHub Actions ya Android Studio use karo.",
-                    issues.single().message
+                assertEquals(BuildPreflight.Severity.WARN, issues.single().severity)
+                assertEquals("SELF_SOURCE_CLOUD_REQUIRED", issues.single().code)
+                assertTrue(
+                    "Expected CLOUD GRADLE BUILD guidance, got: ${issues.single().message}",
+                    issues.single().message.contains("CLOUD GRADLE BUILD", ignoreCase = true)
                 )
+                assertTrue(BuildPreflight.requiresCloudBuild(info))
             } finally {
                 tmpDir.deleteRecursively()
             }

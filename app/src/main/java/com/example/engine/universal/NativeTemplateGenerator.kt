@@ -254,7 +254,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (foundActivityClass != null) {
-                    resolvedLauncherActivity = foundActivityClass!!
+                    resolvedLauncherActivity = foundActivityClass
                 } else {
                     File(javaPkgDir, "MainActivity.java").writeText(
                         NativeTemplateSources.genericFileVaultActivityJava(
@@ -428,7 +428,6 @@ class MainActivity : ComponentActivity() {
                     UniversalInputKind.SHELL_APP -> "shell"
                     UniversalInputKind.R_APP -> "r"
                     UniversalInputKind.PERL_APP -> "perl"
-                    else -> "c"
                 }
                 val langDisplay = summary.kind.badgeLabel
                 val codeDir = File(assetsDir, "code").apply { mkdirs() }

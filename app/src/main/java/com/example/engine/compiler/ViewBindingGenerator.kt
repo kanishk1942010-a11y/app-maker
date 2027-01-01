@@ -228,10 +228,12 @@ object ViewBindingGenerator {
         }
 
         val rootTag = root.tagName
+        if (rootTag == "layout") {
+            return ParsedLayout("android.view.View", false, ignore = true, fields = emptyMap())
+        }
         val isMergeRoot = rootTag == "merge"
         val rootType = when {
             isMergeRoot -> "android.view.View"
-            rootTag == "layout" -> "android.view.View"
             else -> resolveViewType(root)
         }
 

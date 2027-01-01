@@ -2,6 +2,7 @@ package com.example.engine.signing
 
 import com.android.apksig.ApkSigner
 import com.android.apksig.ApkVerifier
+import com.android.apksig.KeyConfig
 import java.io.File
 import java.security.MessageDigest
 
@@ -29,7 +30,7 @@ class LocalApkSigner {
 
         val signerConfig = ApkSigner.SignerConfig.Builder(
             identity.alias,
-            identity.privateKey,
+            KeyConfig.Jca(identity.privateKey),
             listOf(identity.certificate)
         ).build()
 

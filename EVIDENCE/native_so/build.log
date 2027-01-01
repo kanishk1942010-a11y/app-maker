@@ -1,0 +1,42 @@
+Starting on-device build job z2a_20270101_052626_0e4b386d for 'NativeSoDemo.zip'
+Archive validated: 8 entries, 2097 bytes, SHA-256 006fa331e6c8...
+Extraction complete: 8 files, 0 dirs (1 KB).
+Universal detector: Android Gradle Project — Android Gradle project (8 entries)
+Detected Kotlin Android Gradle Project: appId=com.demo.nativeso, kt=1, java=0, xml=1, compose=false, viewBinding=false
+[analyze-WARN] gradle-wrapper.properties missing; Gradle version is unspecified.
+Build session acquired: id=z2a_20270101_052626_0e4b386d, parent=none, depth=0/3, mode=LOCAL NATIVE BUILD, selfSource=false
+Toolchain ready: aapt2=libaapt2.so, zipalign=libzipalign.so, android.jar=android-36
+Compiler self-test OK (12 key classes loaded)
+Resolved 2 offline artifact(s), 2 JAR(s), 0 AAR resource package(s).
+Compiler target: jvm-target=11 (project config: unspecified, default 11)
+AAPT2 linked resources.apk (1 KB) and generated R.java
+AAPT2 linked proto-format resources_proto.apk (1 KB) for AAB
+Running K2JVMCompiler on 1 Kotlin source(s)…
+Kotlin home for ART PathUtil safety: /tmp/robolectric-ComprehensiveFeaturesEndToEndTest_prebuilt_native_jniLibs_are_packaged_in_apk_and_aab_and_checked_for_16KB_elf_alignment1661673146500505822/com.aistudio.zip2apk.kvnqrx-dataDir/cache/build_jobs/z2a_20270101_052626_0e4b386d/compiler/native_compile/kotlin_home
+Compiler thread 'zip2apk-kotlinc' started with 64 MB stack
+Running Eclipse ECJ on 2 Java source(s) (incl. R.java & BuildConfig.java)…
+[ecj-INFO] Using ECJ -1.8 with -bootclasspath android.jar (Android ART has no JDK jrt-fs; ECJ 3.33.0 rejects -bootclasspath at compliance >= 9).
+Compiler thread 'zip2apk-ecj' started with 64 MB stack
+Compiler thread 'zip2apk-bc-debug' started with 64 MB stack
+Compiler thread 'zip2apk-bc-release' started with 64 MB stack
+Variant BuildConfig.class prepared: debug (DEBUG=true, BUILD_TYPE=debug, id=com.demo.nativeso, ver=1.0, custom=0) & release (DEBUG=false, BUILD_TYPE=release, id=com.demo.nativeso, ver=1.0, custom=0)
+Heap status before DEX/R8: 1585 MB headroom (463 MB used / 2048 MB max)
+Debug DEX tree-shaken with R8 (-dontobfuscate -dontoptimize).
+Generated 1 Debug DEX file(s): classes.dex
+Running in-process R8 shrinking for Release (rules: 1 file(s) incl. 0 AAR consumer rule file(s) + safe defaults)…
+Generated 1 R8 shrunk Release DEX file(s): 3 KB (-2.6% vs Debug 3 KB) [classes.dex]
+ABI mode: universal (all available native ABIs included).
+Packaged & 16KB-aligned Debug APK (zipalign -P 16): app-debug-unsigned.apk (32 KB)
+Packaged & 16KB-aligned Release APK (zipalign -P 16): app-release-unsigned.apk (32 KB) (R8 shrunk)
+Packaged unsigned Release AAB: app-release-unsigned.aab (4 KB)
+Signing with local upload keystore (alias='upload', reused=true, sha256=C2:EB:C2:40:...)
+Signed & verified Debug APK: nativeso-debug-signed.apk (41496 bytes)
+Signed & verified Release APK: nativeso-release-signed.apk (41496 bytes)
+Signed & verified AAB bundle: nativeso-release-signed.aab (7385 bytes)
+[verify] Debug APK OK: Verified binary AndroidManifest.xml, resources, and 1 DEX file(s) · ABIs: arm64-v8a, x86_64. · sha256:22783d249f42…
+[verify-WARN] Debug APK: 1 native .so library is not 16KB page-aligned (Android 15+ requirement): lib/x86_64/libdemo.so (4KB)
+[verify] Release APK OK: Verified binary AndroidManifest.xml, resources, and 1 DEX file(s) · ABIs: arm64-v8a, x86_64. · sha256:6d2d1eb807ff…
+[verify-WARN] Release APK: 1 native .so library is not 16KB page-aligned (Android 15+ requirement): lib/x86_64/libdemo.so (4KB)
+[verify] Release AAB OK: Play Store verified · BundleConfig.pb · proto manifest · resources.pb · 8 signed entries · PKCS#7 verified
+[play-console-WARN] 1 native .so library is not 16KB page-aligned (Android 15+ / Play Store requirement): base/lib/x86_64/libdemo.so (4KB)
+Saved signed APKs inside folder: /tmp/robolectric-ComprehensiveFeaturesEndToEndTest_prebuilt_native_jniLibs_are_packaged_in_apk_and_aab_and_checked_for_16KB_elf_alignment1661673146500505822/com.aistudio.zip2apk.kvnqrx-dataDir/files/builds/z2a_20270101_052626_0e4b386d/local_native/nativeso_APK_Outputs

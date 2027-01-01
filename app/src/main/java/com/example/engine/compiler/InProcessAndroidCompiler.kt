@@ -168,7 +168,7 @@ class InProcessAndroidCompiler {
             ?: "com.example.compiled"
         val effectiveAppId = projectInfo.applicationId ?: effectiveNamespace
         val minSdk = (projectInfo.minSdk ?: 24).coerceAtLeast(21)
-        val targetSdk = (projectInfo.targetSdk ?: 35).coerceAtLeast(minSdk)
+        val targetSdk = (projectInfo.targetSdk ?: 36).coerceAtLeast(minSdk)
         val effectiveJvmTarget = normalizeJvmTarget(projectInfo.jvmTarget)
         val effectiveEcjLevel = toEcjLevelFlag(effectiveJvmTarget)
         onLogLine("Compiler target: jvm-target=$effectiveJvmTarget (project config: ${projectInfo.jvmTarget ?: "unspecified, default 11"})")
@@ -243,18 +243,50 @@ class InProcessAndroidCompiler {
             if (aarFlatZip.isFile) compiledResArchives.add(aarFlatZip)
         }
 
+        // Pre-compute source roots & ViewBinding interface availability for DataBinding / ViewBinding codegen
+        val bindingSourceRoots = buildList {
+            add(File(moduleDir, "src/main/java"))
+            add(File(moduleDir, "src/main/kotlin"))
+            extraModuleDirs.forEach { subDir ->
+                add(File(subDir, "src/main/java"))
+                add(File(subDir, "src/main/kotlin"))
+            }
+            add(File(projectRoot, "src/main/java"))
+            add(File(projectRoot, "src/main/kotlin"))
+        }.filter { it.isDirectory }.distinctBy { it.canonicalPath }
+        val implViewBindingInterface = ViewBindingGenerator.hasViewBindingInterfaceOnClasspath(dependencyBundle.classpathJars)
+
         // Compile sub-module res/ before app res/ so app resources override overlays
         extraModuleDirs.forEachIndexed { idx, subDir ->
             val subRes = File(subDir, "src/main/res")
             if (subRes.isDirectory && subRes.listFiles()?.isNotEmpty() == true) {
                 currentCoroutineContext().ensureActive()
-                detectModulePackageName(subDir)?.let { subPkg ->
+                val subPkg = detectModulePackageName(subDir)
+                if (subPkg != null) {
                     extraPackages.add(subPkg)
+                }
+                val effectiveSubRes = if (projectInfo.usesDataBinding || DataBindingGenerator.hasDataBindingLayouts(subRes)) {
+                    val dbResult = DataBindingGenerator.process(
+                        resDir = subRes,
+                        namespace = subPkg ?: effectiveNamespace,
+                        stagedResDir = File(compileRoot, "staged_db_res_submod_$idx"),
+                        outJavaDir = genJavaDir,
+                        implementViewBindingInterface = implViewBindingInterface,
+                        sourceRoots = bindingSourceRoots
+                    )
+                    dbResult.warnings.forEach { onLogLine("[databinding-WARN] $it") }
+                    dbResult.unsupportedFeatures.forEach { onLogLine("[databinding-WARN] $it") }
+                    if (dbResult.dataBoundLayoutCount > 0) {
+                        onLogLine("DataBinding (${subDir.name}): stripped ${dbResult.dataBoundLayoutCount} <layout> XML(s) and generated ${dbResult.bindingsGeneratedCount} *Binding.java class(es) on-device.")
+                    }
+                    dbResult.stagedResDir ?: subRes
+                } else {
+                    subRes
                 }
                 val subFlatZip = File(resFlatDir, "submod_${idx}_res.zip")
                 val (ok, log) = runExec(
                     aapt2Executable,
-                    listOf("compile", "--dir", subRes.absolutePath, "-o", subFlatZip.absolutePath),
+                    listOf("compile", "--dir", effectiveSubRes.absolutePath, "-o", subFlatZip.absolutePath),
                     compileRoot
                 )
                 if (log.isNotBlank()) aapt2LogBuilder.appendLine("--- submod_${subDir.name} ---").appendLine(log)
@@ -301,10 +333,32 @@ class InProcessAndroidCompiler {
 
         if (appResDir != null) {
             currentCoroutineContext().ensureActive()
+            val effectiveAppResDir = if (projectInfo.usesDataBinding || DataBindingGenerator.hasDataBindingLayouts(appResDir)) {
+                val dbResult = DataBindingGenerator.process(
+                    resDir = appResDir,
+                    namespace = effectiveNamespace,
+                    stagedResDir = File(compileRoot, "staged_db_res_app"),
+                    outJavaDir = genJavaDir,
+                    implementViewBindingInterface = implViewBindingInterface,
+                    sourceRoots = bindingSourceRoots
+                )
+                dbResult.warnings.forEach { onLogLine("[databinding-WARN] $it") }
+                dbResult.unsupportedFeatures.forEach { onLogLine("[databinding-WARN] $it") }
+                if (dbResult.dataBoundLayoutCount > 0) {
+                    onLogLine(
+                        "DataBinding: stripped ${dbResult.dataBoundLayoutCount} <layout> XML(s) and generated " +
+                            "${dbResult.bindingsGeneratedCount} *Binding.java class(es) on-device" +
+                            (if (implViewBindingInterface) " [implements ViewBinding]" else " [standalone]")
+                    )
+                }
+                dbResult.stagedResDir ?: appResDir
+            } else {
+                appResDir
+            }
             val appFlatZip = File(resFlatDir, "app_res.zip")
             val (ok, log) = runExec(
                 aapt2Executable,
-                listOf("compile", "--dir", appResDir.absolutePath, "-o", appFlatZip.absolutePath),
+                listOf("compile", "--dir", effectiveAppResDir.absolutePath, "-o", appFlatZip.absolutePath),
                 compileRoot
             )
             if (log.isNotBlank()) aapt2LogBuilder.appendLine("--- app_res ---").appendLine(log)
@@ -318,6 +372,43 @@ class InProcessAndroidCompiler {
                 )
             }
             if (appFlatZip.isFile) compiledResArchives.add(appFlatZip)
+        }
+
+        // If navigation XMLs exist without androidx.navigation AAR attr declarations, emit minimal
+        // fallback <attr> definitions so AAPT2 link succeeds cleanly on standalone Safe Args projects.
+        val navResDirs = buildList {
+            if (appResDir != null && SafeArgsGenerator.hasNavigationGraphs(appResDir)) add(appResDir)
+            extraModuleDirs.forEach { subDir ->
+                val subRes = File(subDir, "src/main/res")
+                if (SafeArgsGenerator.hasNavigationGraphs(subRes)) add(subRes)
+            }
+        }
+        if (navResDirs.isNotEmpty()) {
+            val allExistingResDirs = buildList {
+                dependencyBundle.aarResources.forEach { add(it.resDir) }
+                extraModuleDirs.forEach { add(File(it, "src/main/res")) }
+                if (appResDir != null) add(appResDir)
+            }
+            val (fallbackNavAttrDir, fallbackAttrs) = SafeArgsGenerator.generateMissingNavAttrsResXml(
+                navResDirs = navResDirs,
+                existingResDirs = allExistingResDirs,
+                outResDir = File(compileRoot, "generated_safeargs_nav_attrs_res")
+            )
+            if (fallbackNavAttrDir != null && fallbackAttrs.isNotEmpty()) {
+                val navAttrFlatZip = File(resFlatDir, "safeargs_nav_attrs_res.zip")
+                val (ok, log) = runExec(
+                    aapt2Executable,
+                    listOf("compile", "--dir", fallbackNavAttrDir.absolutePath, "-o", navAttrFlatZip.absolutePath),
+                    compileRoot
+                )
+                if (log.isNotBlank()) aapt2LogBuilder.appendLine("--- safeargs_nav_attrs_res ---").appendLine(log)
+                if (ok && navAttrFlatZip.isFile) {
+                    compiledResArchives.add(navAttrFlatZip)
+                    onLogLine("SafeArgs: synthesized ${fallbackAttrs.size} missing navigation XML <attr> declaration(s) (${fallbackAttrs.joinToString(", ")}) for standalone AAPT2 link.")
+                } else {
+                    onLogLine("[safeargs-WARN] AAPT2 failed compiling fallback navigation attrs: ${extractPrimaryError(log, "AAPT2 error")}")
+                }
+            }
         }
 
         // Link resources.apk + R.java (+ ProGuard keep rules for R8 shrinking)
@@ -371,17 +462,34 @@ class InProcessAndroidCompiler {
         }
         onLogLine("AAPT2 linked resources.apk (${resourcesApk.length() / 1024} KB) and generated R.java")
 
-        // Also link proto-format resources for real Android App Bundle (.aab) generation
+        // Also link proto-format resources for real Android App Bundle (.aab) generation.
+        // Strip android:debuggable="true" / android:testOnly="true" so Play Console accepts the release AAB.
         val resourcesProtoApk = File(compileRoot, "resources_proto.apk")
+        val releaseProtoManifest = File(compileRoot, "AndroidManifest_release_proto.xml")
         var aabWarning: String? = null
+        val protoReleaseAppId = effectiveAppId + projectInfo.releaseApplicationIdSuffix.orEmpty()
+        val protoReleaseVersionName = (projectInfo.versionName ?: "1.0") + projectInfo.releaseVersionNameSuffix.orEmpty()
         val protoLinkArgs = if (options.buildReleaseAab) {
+            val rawManifestXml = runCatching { stagedManifest.readText(StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+            val sanitizedXml = rawManifestXml
+                .replace(Regex("""\bandroid:debuggable\s*=\s*"true""""), "android:debuggable=\"false\"")
+                .replace(Regex("""\bandroid:debuggable\s*=\s*'true'"""), "android:debuggable='false'")
+                .replace(Regex("""\bandroid:testOnly\s*=\s*"true""""), "android:testOnly=\"false\"")
+                .replace(Regex("""\bandroid:testOnly\s*=\s*'true'"""), "android:testOnly='false'")
+            val effectiveProtoManifest = if (sanitizedXml.isNotEmpty() && sanitizedXml != rawManifestXml) {
+                releaseProtoManifest.writeText(sanitizedXml, StandardCharsets.UTF_8)
+                onLogLine("[aab] Cleared android:debuggable/testOnly=true from Release AAB manifest for Play Console compatibility.")
+                releaseProtoManifest
+            } else {
+                stagedManifest
+            }
             buildList {
                 add("link")
                 add("--proto-format")
                 add("-I")
                 add(androidJar.absolutePath)
                 add("--manifest")
-                add(stagedManifest.absolutePath)
+                add(effectiveProtoManifest.absolutePath)
                 add("-o")
                 add(resourcesProtoApk.absolutePath)
                 add("--min-sdk-version")
@@ -391,15 +499,16 @@ class InProcessAndroidCompiler {
                 add("--version-code")
                 add((projectInfo.versionCode ?: 1).toString())
                 add("--version-name")
-                add(projectInfo.versionName ?: "1.0")
+                add(protoReleaseVersionName)
                 add("--auto-add-overlay")
-                if (extraPackages.isNotEmpty()) {
+                val filteredExtra = extraPackages.filter { it != effectiveNamespace && it != protoReleaseAppId }
+                if (filteredExtra.isNotEmpty()) {
                     add("--extra-packages")
-                    add(extraPackages.joinToString(":"))
+                    add(filteredExtra.joinToString(":"))
                 }
-                if (effectiveAppId != effectiveNamespace) {
+                if (protoReleaseAppId != effectiveNamespace) {
                     add("--rename-manifest-package")
-                    add(effectiveAppId)
+                    add(protoReleaseAppId)
                     add("--custom-package")
                     add(effectiveNamespace)
                 }
@@ -466,6 +575,49 @@ class InProcessAndroidCompiler {
                     (if (totalIgnoredBindings > 0) " (skipped $totalIgnoredBindings ignored)" else "") +
                     (if (implInterface) " [implements ViewBinding]" else " [standalone]")
             )
+        }
+
+        // Generate Navigation Safe Args (*Directions.java / *Args.java) on-device when enabled or nav graphs exist.
+        val hasAnyNavGraph = (appResDir != null && SafeArgsGenerator.hasNavigationGraphs(appResDir)) ||
+            extraModuleDirs.any { SafeArgsGenerator.hasNavigationGraphs(File(it, "src/main/res")) }
+        if (projectInfo.usesSafeArgs || hasAnyNavGraph) {
+            val navDirsOnCp = SafeArgsGenerator.hasNavDirectionsOnClasspath(dependencyBundle.classpathJars)
+            var totalDirections = 0
+            var totalArgs = 0
+            val saWarnings = mutableListOf<String>()
+            if (appResDir != null && SafeArgsGenerator.hasNavigationGraphs(appResDir)) {
+                val saRes = SafeArgsGenerator.generate(
+                    resDir = appResDir,
+                    namespace = effectiveNamespace,
+                    outJavaDir = genJavaDir,
+                    navDirectionsOnClasspath = navDirsOnCp
+                )
+                totalDirections += saRes.directionsCount
+                totalArgs += saRes.argsCount
+                saWarnings.addAll(saRes.warnings)
+            }
+            extraModuleDirs.forEach { subDir ->
+                val subRes = File(subDir, "src/main/res")
+                if (SafeArgsGenerator.hasNavigationGraphs(subRes)) {
+                    val subPkg = detectModulePackageName(subDir) ?: effectiveNamespace
+                    val saRes = SafeArgsGenerator.generate(
+                        resDir = subRes,
+                        namespace = subPkg,
+                        outJavaDir = genJavaDir,
+                        navDirectionsOnClasspath = navDirsOnCp
+                    )
+                    totalDirections += saRes.directionsCount
+                    totalArgs += saRes.argsCount
+                    saWarnings.addAll(saRes.warnings)
+                }
+            }
+            saWarnings.forEach { onLogLine("[safeargs-WARN] $it") }
+            if (totalDirections > 0 || totalArgs > 0 || projectInfo.usesSafeArgs) {
+                onLogLine(
+                    "SafeArgs: generated $totalDirections *Directions.java and $totalArgs *Args.java class(es) on-device" +
+                        (if (navDirsOnCp) " [uses classpath NavDirections]" else " [standalone NavDirections]")
+                )
+            }
         }
 
         // Generate non-inlined BuildConfig.java (shared compile placeholder; Debug & Release variants get

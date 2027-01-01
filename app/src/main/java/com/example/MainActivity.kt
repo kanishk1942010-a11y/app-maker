@@ -138,6 +138,25 @@ fun Zip2ApkApp(
         }
     }
 
+    val createUploadKeyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { destUri ->
+        if (destUri != null) {
+            viewModel.exportUploadKeystore(destUri)
+        }
+    }
+
+    var pendingCloudSourceZipPath by remember { mutableStateOf<String?>(null) }
+    val createCloudSourceZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { destUri ->
+        val srcPath = pendingCloudSourceZipPath
+        pendingCloudSourceZipPath = null
+        if (destUri != null && srcPath != null) {
+            viewModel.exportCloudSourceZipToUri(srcPath, destUri)
+        }
+    }
+
     LaunchedEffect(uiState.pendingNavigateToResult) {
         if (uiState.pendingNavigateToResult) {
             viewModel.consumeResultNavigation()
@@ -194,6 +213,9 @@ fun Zip2ApkApp(
                         launchSingleTop = true
                     }
                 },
+                onOpenInspectorClick = {
+                    navController.navigate(Routes.ROUTE_INSPECTOR) { launchSingleTop = true }
+                },
                 onUpdateUniversalConfig = viewModel::updateUniversalConfig,
                 onPickCustomIconClick = {
                     iconPickerLauncher.launch(
@@ -248,6 +270,14 @@ fun Zip2ApkApp(
                             }
                         }
                     )
+                },
+                onStartCloudBuildClick = { config ->
+                    viewModel.startCloudGradleBuild(config)
+                },
+                onExportCloudSourceClick = { srcPath ->
+                    pendingCloudSourceZipPath = srcPath
+                    val name = java.io.File(srcPath).name.ifBlank { "complete-source.zip" }
+                    createCloudSourceZipLauncher.launch(name)
                 },
                 onSnackbarDismissed = viewModel::clearSnackbar
             )
@@ -348,11 +378,30 @@ fun Zip2ApkApp(
         }
 
         composable(Routes.ROUTE_SETTINGS) {
+            val backupInfo = remember(uiState.buildHistory.size, uiState.isBuilding) { viewModel.getUploadKeyBackupInfo() }
             SettingsScreen(
                 maskedApiKey = uiState.maskedApiKey,
                 onBackClick = { navController.popBackStack() },
                 onSaveApiKey = viewModel::saveGeminiApiKey,
-                onClearApiKey = viewModel::clearGeminiApiKey
+                onClearApiKey = viewModel::clearGeminiApiKey,
+                maskedGitHubToken = uiState.maskedGitHubToken,
+                onSaveGitHubToken = viewModel::saveGitHubToken,
+                onClearGitHubToken = viewModel::clearGitHubToken,
+                uploadKeyBackup = backupInfo,
+                onExportUploadKey = {
+                    createUploadKeyLauncher.launch("zip2apk-upload-key.jks")
+                },
+                onCopyUploadPassword = { pw ->
+                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    val clip = android.content.ClipData.newPlainText("Upload Key Password", pw)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        clip.description.extras = android.os.PersistableBundle().apply {
+                            putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    cm.setPrimaryClip(clip)
+                    android.widget.Toast.makeText(context, "Upload key password copied", android.widget.Toast.LENGTH_SHORT).show()
+                }
             )
         }
 
@@ -408,6 +457,9 @@ fun Zip2ApkApp(
             )
         }
 
+        composable(Routes.ROUTE_INSPECTOR) {
+            com.example.ui.screens.InspectorScreen(onBackClick = { navController.popBackStack() })
+        }
         composable(Routes.ROUTE_STUDIO) {
             CodeStudioScreen(
                 isBuilding = uiState.isBuilding,

@@ -1,0 +1,16 @@
+artifact=app/build/outputs/apk/debug/app-debug.apk
+bytes=173433545
+sha256=1a62e0d0e541d92fd37444a8aebcf75a4b7b65b165b5e1360b625ad74faec0aa
+embedded_toolchain_packs=17
+apksigner:
+Verifies
+Verified using v1 scheme (JAR signing): false
+Verified using v2 scheme (APK Signature Scheme v2): true
+Verified using v3 scheme (APK Signature Scheme v3): false
+Verified using v3.1 scheme (APK Signature Scheme v3.1): false
+Verified using v4 scheme (APK Signature Scheme v4): false
+Verified for SourceStamp: false
+Number of signers: 1
+Signer #1 certificate DN: CN=Android Debug, O=Android, C=US
+Signer #1 certificate SHA-256 digest: 908a07fa34b19079c5d3ec0ee8bc1cc8e8dd97fe867459825616fd278db210a0
+Signer #1 certificate SHA-1 digest: d87d4c705826f9f917826c1caa66187d34580590

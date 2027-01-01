@@ -5,11 +5,13 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.security.MessageDigest
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -23,9 +25,11 @@ class OnlineMavenFetcher(
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 30_000,
     private val maxArtifactBytes: Long = 60L * 1024L * 1024L,
-    private val maxArtifactsPerBuild: Int = 400,
+    private val maxArtifactsPerBuild: Int = 1000,
     private val maxRetries: Int = 3,
-    private val retryBackoffMs: Long = 250L
+    private val retryBackoffMs: Long = 250L,
+    private val verifyChecksums: Boolean = true,
+    private val minStorageMarginBytes: Long = 32L * 1024L * 1024L
 ) {
 
     data class FetchResult(
@@ -720,7 +724,14 @@ class OnlineMavenFetcher(
         }
 
         if (queue.isNotEmpty() && downloaded.size >= maxArtifactsPerBuild) {
-            onLog("[online-WARN] Reached per-build download cap ($maxArtifactsPerBuild artifacts). Remaining deps skipped.")
+            val sampleSkipped = queue.take(5).joinToString(", ")
+            onLog(
+                "[online-WARN] Reached per-build download cap ($maxArtifactsPerBuild artifacts). " +
+                    "${queue.size} remaining dep(s) skipped (e.g. $sampleSkipped)."
+            )
+            queue.take(20).forEach { coord ->
+                failed.putIfAbsent(coord, "Skipped: per-build download cap ($maxArtifactsPerBuild) reached")
+            }
         }
 
         return FetchResult(
@@ -958,22 +969,93 @@ class OnlineMavenFetcher(
         return null
     }
 
-    private fun downloadToFile(
+    internal fun hasEnoughStorage(
+        dir: File,
+        requiredBytes: Long,
+        safetyMarginBytes: Long = minStorageMarginBytes
+    ): Boolean {
+        val checkDir = generateSequence(dir) { it.parentFile }.firstOrNull { it.exists() } ?: return true
+        val usable = checkDir.usableSpace
+        if (usable <= 0L) return true
+        return usable >= requiredBytes.coerceAtLeast(0L) + safetyMarginBytes.coerceAtLeast(0L)
+    }
+
+    internal fun computeFileDigest(file: File, algorithm: String): String {
+        val digest = MessageDigest.getInstance(algorithm)
+        val buf = ByteArray(32 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Verifies a downloaded file against its Maven repository `.sha256` or `.sha1` sidecar file
+     * when published. Returns `false` if a published checksum mismatches; returns `true` when
+     * verified or when the repository does not expose sidecar checksums.
+     */
+    internal fun verifyRemoteChecksum(
+        urlString: String,
+        file: File,
+        isCancelled: () -> Boolean = { false }
+    ): Boolean {
+        if (!verifyChecksums) return true
+        val checks = listOf(
+            "sha256" to ("SHA-256" to 64),
+            "sha1" to ("SHA-1" to 40)
+        )
+        for ((ext, spec) in checks) {
+            if (isCancelled()) return false
+            val (algo, expectedLen) = spec
+            val raw = downloadText("$urlString.$ext", isCancelled) ?: continue
+            val expectedHex = raw.trim()
+                .substringBefore(' ')
+                .substringBefore('\t')
+                .substringBefore('\n')
+                .lowercase()
+            if (expectedHex.length != expectedLen || !expectedHex.all { it in '0'..'9' || it in 'a'..'f' }) {
+                continue
+            }
+            val actualHex = runCatching { computeFileDigest(file, algo).lowercase() }.getOrNull() ?: return false
+            return actualHex == expectedHex
+        }
+        // Repository did not publish a valid .sha256 or .sha1 sidecar checksum.
+        return true
+    }
+
+    internal fun downloadToFile(
         urlString: String,
         destFile: File,
         cacheCanonical: String,
         isCancelled: () -> Boolean = { false }
     ): Long? {
         if (!destFile.canonicalPath.startsWith(cacheCanonical)) return null
+        val parentDir = destFile.parentFile ?: return null
+        if (!hasEnoughStorage(parentDir, 0L)) return null
+        parentDir.mkdirs()
+        val partFile = File(parentDir, "${destFile.name}.part")
         val attempts = maxRetries.coerceAtLeast(1)
         for (attempt in 0 until attempts) {
             if (isCancelled()) return null
             var shouldRetry = false
             var currentUrl = urlString
+            val existingLen = if (partFile.isFile && partFile.length() in 1L..maxArtifactBytes) {
+                partFile.length()
+            } else {
+                if (partFile.exists()) partFile.delete()
+                0L
+            }
             for (hop in 0 until 5) {
                 if (isCancelled()) return null
                 val conn = openValidatedConnection(currentUrl) ?: return null
                 try {
+                    if (existingLen > 0L) {
+                        conn.setRequestProperty("Range", "bytes=$existingLen-")
+                    }
                     val code = conn.responseCode
                     if (code in 300..399) {
                         val loc = conn.getHeaderField("Location") ?: return null
@@ -982,20 +1064,32 @@ class OnlineMavenFetcher(
                         currentUrl = next
                         continue
                     }
+                    if (code == 416) {
+                        partFile.delete()
+                        shouldRetry = true
+                        break
+                    }
                     if (isRetryableHttpCode(code)) {
                         shouldRetry = true
                         break
                     }
-                    if (code != HttpURLConnection.HTTP_OK) return null
+                    val isPartial = code == HttpURLConnection.HTTP_PARTIAL && existingLen > 0L
+                    if (code != HttpURLConnection.HTTP_OK && !isPartial) return null
                     val contentLength = conn.contentLengthLong
-                    if (contentLength > maxArtifactBytes) return null
+                    val totalExpected = if (isPartial && contentLength > 0L) existingLen + contentLength else contentLength
+                    if (totalExpected > maxArtifactBytes) {
+                        partFile.delete()
+                        return null
+                    }
+                    val neededBytes = if (contentLength > 0L) contentLength else 0L
+                    if (!hasEnoughStorage(parentDir, neededBytes)) {
+                        return null
+                    }
 
-                    destFile.parentFile?.mkdirs()
-                    val tmp = File(destFile.parentFile, "${destFile.name}.tmp")
-                    var written = 0L
+                    var written = if (isPartial) existingLen else 0L
                     try {
                         conn.inputStream.use { input ->
-                            FileOutputStream(tmp).use { output ->
+                            FileOutputStream(partFile, isPartial).use { output ->
                                 val buf = ByteArray(32 * 1024)
                                 while (true) {
                                     if (isCancelled()) throw IOException("Download cancelled")
@@ -1003,6 +1097,7 @@ class OnlineMavenFetcher(
                                     if (read <= 0) break
                                     written += read
                                     if (written > maxArtifactBytes) {
+                                        partFile.delete()
                                         throw IOException("Artifact exceeded max allowed size")
                                     }
                                     output.write(buf, 0, read)
@@ -1010,17 +1105,22 @@ class OnlineMavenFetcher(
                             }
                         }
                         if (written <= 0L) {
-                            tmp.delete()
+                            partFile.delete()
+                            return null
+                        }
+                        if (verifyChecksums && !verifyRemoteChecksum(urlString, partFile, isCancelled)) {
+                            partFile.delete()
                             return null
                         }
                         if (destFile.exists()) destFile.delete()
-                        if (!tmp.renameTo(destFile)) {
-                            tmp.copyTo(destFile, overwrite = true)
-                            tmp.delete()
+                        if (!partFile.renameTo(destFile)) {
+                            partFile.copyTo(destFile, overwrite = true)
+                            partFile.delete()
                         }
                         return written
                     } catch (_: IOException) {
-                        tmp.delete()
+                        // Preserve .part file for HTTP Range resumption on transient failure.
+                        if (isCancelled()) partFile.delete()
                         shouldRetry = !isCancelled()
                         break
                     }

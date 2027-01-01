@@ -1,5 +1,62 @@
 # Patch Notes — ZIP2APK Builder
 
+## Final Completion Pass (Two-Way DataBinding, `@Parcelize` Expansion & Stale Cloud-Flag Fix, Prebuilt `.so` E2E & Full Test Sweep)
+
+### Fixes & Upgrades Added
+1. **Stale `CLOUD_REQUIRED` Fix after Full `@Parcelize` Migration (`LocalBuildEngine.kt`):**
+   - After `ProjectAutoMigrator` migrated all `@Parcelize` classes, `analyzed.copy(usesParcelize = false)` previously left `"kotlin-parcelize compiler plugin requires full Gradle"` in `buildRequirements.desktopOnlyReasons` and kept `capabilityTier = CLOUD_REQUIRED`. Now recomputes `buildRequirements` to `LOCAL_COMPATIBLE` / `LOCAL_NATIVE_BUILD` when no other desktop-only reasons remain.
+2. **Expanded `@Parcelize` Type Codegen (`ProjectAutoMigrator.kt`):**
+   - Added read/write codegen for `Short`, `Char`, `IntArray`, `LongArray`, `FloatArray`, `DoubleArray`, `BooleanArray`, `ByteArray`, and `Array<String>` (both nullable and non-nullable).
+3. **Guarded Two-Way DataBinding & Compound Expressions (`DataBindingGenerator.kt`):**
+   - Added setter indexing (`setterMethodByClassAndProp`) in `SourceMemberIndex` for Kotlin `var` properties (incl. `is*`) and Java `public void set<Prop>(...)`.
+   - Generates re-entrancy-guarded (`mIsUpdatingBindings`) two-way listeners for `text` (`TextWatcher`), `checked` (`OnCheckedChangeListener`), and `progress` (`SeekBar.OnSeekBarChangeListener`) when targeting mutable properties with a setter; read-only properties still fall back to one-way with warning.
+   - Added top-level boolean/equality binary operators (`||`, `&&`, `==`, `!=`) via `findTopLevelOperator(...)`.
+4. **3 New Real End-to-End Tests (`ComprehensiveFeaturesEndToEndTest.kt`):**
+   - `parcelize`: verifies `@Parcelize` migration, expanded array/primitive types, `capabilityTier == LOCAL_COMPATIBLE`, `usesParcelize == false`, and `UserPayload` + `CREATOR` in DEX (`16,783 B` debug / `16,783 B` release / `9,877 B` AAB, `v2+v3`, `jarsigner exit=0`).
+   - `databinding_twoway`: verifies `addTextChangedListener`, `setOnCheckedChangeListener`, `setOnSeekBarChangeListener`, `mIsUpdatingBindings`, and `java/util/Objects` in DEX (`16,857 B` debug / `12,761 B` release / `9,493 B` AAB, `v2+v3`, `jarsigner exit=0`).
+   - `native_so`: verifies prebuilt `arm64-v8a` (16 KB `0x4000`) and `x86_64` (4 KB `0x1000`) `.so` packaging into APK/AAB plus `ElfAlignmentChecker.scanApk`/`scanAab` accuracy (`41,496 B` debug / `41,496 B` release / `7,385 B` AAB, `v2+v3`, `jarsigner exit=0`).
+
+### Verified Results & Evidence
+- `ComprehensiveFeaturesEndToEndTest` (all 8 tests), `AndroidRegexCompatUnitTest`, `BuilderCompletenessUnitTest`, `Phase21SelfBuildAndRecursionUnitTest`, `Phase22HardeningAndVerificationUnitTest`: **PASSED** (`1m 52s`, 0 warnings).
+- Batch A (10 previously unexecuted suites: `AuditFixesUnitTest`, `CompilerFixesUnitTest`, `CrashFormatterUnitTest`, `DownloadAndSelfSourceRecoveryUnitTest`, `EncryptedApiKeyAndHindiErrorUnitTest`, `ExampleRobolectricTest`, `ExampleUnitTest`, `KotlinCompilerRuntimeDepsTest`, `PatchFeaturesUnitTest`, `PlayStoreAabComplianceUnitTest`): **PASSED** (`43s`).
+- Batch B (3 previously unexecuted heavy E2E suites: `CodingSystemsEndToEndUnitTest`, `Top20CodingSystemsEndToEndUnitTest`, `UniversalInputAndTemplatesUnitTest`): **PASSED** (`1m 43s`).
+- `Zip2ApkEngineRobolectricTest` remaining 2 Compose E2E tests:
+  - `build engine compiles sample kotlin android project end to end into signed apks offline`: **PASSED** (`54s`).
+  - `build engine compiles compose bom sample kotlin app zip end to end offline`: **PASSED** (`3m 2s`).
+- `:app:verifyArtCompat --rerun`: **PASSED** (`4s`, `Scanned jars (14)`, `Missing java.*/javax.* classes: 0`).
+- `:app:assembleDebug` (builder self-build): **PASSED** (`15s`, `173,433,545 B`, SHA-256 `1a62e0d0e541d92fd37444a8aebcf75a4b7b65b165b5e1360b625ad74faec0aa`, `apksigner v2=true`, `embedded_toolchain_packs=17`; see `EVIDENCE/builder_self_build.txt`).
+- Host SDK `apksigner verify` + `aapt2 dump badging` appended to `EVIDENCE/host_sdk_verification.txt`.
+
+## Zero-Skip Completion Pass (DataBinding, Safe Args, Offline Compat Pack 17 & Full Evidence)
+
+### Fixes & Features Added
+1. **On-Device Navigation Safe Args (`SafeArgsGenerator.kt`, `InProcessAndroidCompiler.kt`):**
+   - Generates `*Directions.java` and `*Args.java` (including global actions, `Builder`, `fromBundle`/`toBundle`, and standalone `androidx.navigation.NavDirections` fallback when absent from classpath).
+   - Fixed nested block-comment KDoc syntax error (`res/navigation/*.xml` → `res/navigation/<graph>.xml`).
+   - Added `generateMissingNavAttrsResXml(...)` to synthesize missing `res-auto` navigation `<attr>` declarations only when `androidx.navigation` AAR resources are not on the classpath, enabling standalone `aapt2 link`.
+2. **On-Device DataBinding (`DataBindingGenerator.kt`, `ViewBindingGenerator.kt`, `InProcessAndroidCompiler.kt`):**
+   - Strips `<layout>`, `<data>`, and `@{...}`/`@={...}` expressions into a staged `res/` tree prior to `aapt2 compile` and emits `<pkg>.databinding.<Layout>Binding.java`.
+   - Fixed `SourceMemberIndex` to preserve exact Kotlin/Java `is*` boolean getter names and fixed `translateBindingStatement` to box evaluated values into `Object _dbVal` with `instanceof Number` guards for primitive-type safety under ECJ.
+   - Updated `ViewBindingGenerator.kt` to skip `<layout>` root XMLs to prevent duplicate binding classes.
+   - Honestly logs `[databinding-WARN]` for two-way `@={...}` and custom `@BindingAdapter` attributes requiring kapt/full Gradle.
+3. **Groovy DSL & Preflight Alignment (`AndroidProjectAnalyzer.kt`, `BuildPreflight.kt`, `BuilderCompletenessUnitTest.kt`):**
+   - Expanded `viewBinding`/`dataBinding` detection regexes for Groovy syntax without `=` (`viewBinding true`, `dataBinding { enabled true }`).
+   - Changed `DATA_BINDING_UNSUPPORTED` / `SAFE_ARGS_UNSUPPORTED` (`BLOCK`) to `DATA_BINDING_ON_DEVICE` / `SAFE_ARGS_ON_DEVICE` (`WARN`) and removed both from `desktopOnlyReasons`.
+4. **Offline Maven Compat Pack 17 (`app/src/main/assets/toolchain_pack_17_compat_libs.zip`, `LocalToolchainManager.kt`):**
+   - Added `org.jetbrains:annotations:23.0.0`, `androidx.emoji2:emoji2:1.3.0`, and `androidx.emoji2:emoji2-views-helper:1.3.0` (`187,269 B`) without weakening strict no-silent-downgrade enforcement, and bumped `BUNDLED_PACK_VERSION` to `"2026.12.9-embedded"`.
+5. **Compiler Warning Cleanup (`LocalApkSigner.kt`, `NativeTemplateGenerator.kt`):**
+   - Replaced deprecated `ApkSigner.SignerConfig.Builder(String, PrivateKey, List)` with `KeyConfig.Jca(identity.privateKey)`.
+   - Removed unnecessary `!!` and redundant `else` branch in `NativeTemplateGenerator.kt`.
+   - Main and unit-test Kotlin now compile with **0 errors and 0 warnings**.
+
+### Verified Results & Evidence (`IMPLEMENTATION_CHECKLIST.md`, `EVIDENCE/`)
+- `ComprehensiveFeaturesEndToEndTest`: **5/5 PASSED** (`safe_args`, `databinding` Groovy DSL, `java_db_safeargs` ECJ, `multimodule_flavors`, diagnostics/ELF 16 KB/self-source). Verified with host SDK `apksigner` (`v2+v3`), `aapt2 dump badging`, and `jarsigner -verify` (`EVIDENCE/host_sdk_verification.txt`).
+- `Stage8To11EndToEndRobolectricTest`: **5/5 PASSED** (`JavaTestApp.zip`, `QuickCalcBasic.zip`, `AppCompatVbDemo`, `TaskFlowCompose.zip` `7,758,244 B` debug / `1,270,122 B` R8 release / `965,922 B` AAB, `sample-kotlin-app.zip` `7,758,244 B` debug / `1,089,898 B` R8 release / `780,693 B` AAB).
+- `Zip2ApkEngineRobolectricTest`: `split bundled assets unpack...` **PASSED** and `build engine compiles real jetpack compose app with version catalog into output folder` **PASSED**.
+- `:app:verifyArtCompat --rerun`: **PASSED** (`Scanned jars (14)`, `Missing java.*/javax.* classes: 0`).
+- `:app:assembleDebug`: **PASSED** (`173,202,782 B`, `apksigner v2=true`, `assets/toolchain_pack_17_compat_libs.zip` verified inside APK; see `EVIDENCE/builder_self_build.txt`).
+- All fast regression suites (`AndroidRegexCompatUnitTest`, `BuilderCompletenessUnitTest`, `Phase21SelfBuildAndRecursionUnitTest`, `Phase22HardeningAndVerificationUnitTest`, `ArtSimToolchainTest`, `EcjArtCompatUnitTest`, `ToolchainSmokeTestRunnerUnitTest`, `CompilerSelfTestUnitTest`, plus 9 additional engine/resolver/repair tests): **PASSED**.
+
 ## Direct Downloads, History Download Button & Own-Code / Offline Recovery APK
 
 ### Fixes Applied

@@ -1,0 +1,46 @@
+Starting on-device build job z2a_20270101_052621_4c6fa6ed for 'MultiModFlavorDemo.zip'
+Archive validated: 11 entries, 3177 bytes, SHA-256 09559023dc32...
+Extraction complete: 11 files, 0 dirs (2 KB).
+Universal detector: Android Gradle Project — Android Gradle project (11 entries)
+Detected Android Studio Multi-Module Project: appId=com.demo.multimod, kt=1, java=1, xml=3, compose=false, viewBinding=true
+[analyze-WARN] gradle-wrapper.properties missing; Gradle version is unspecified.
+[analyze-WARN] Detected product flavors (free, paid): on-device offline builder does not run flavor-specific Gradle variants; builds default debug/release outputs.
+[analyze-WARN] ViewBinding enabled (viewBinding = true): generating *Binding classes on-device.
+[analyze-WARN] Parsed 1 custom BuildConfig field(s) from Gradle DSL (default=1, debug=0, release=0).
+Build session acquired: id=z2a_20270101_052621_4c6fa6ed, parent=none, depth=0/3, mode=LOCAL NATIVE BUILD, selfSource=false
+Toolchain ready: aapt2=libaapt2.so, zipalign=libzipalign.so, android.jar=android-36
+Compiler self-test OK (12 key classes loaded)
+Resolved 2 offline artifact(s), 2 JAR(s), 0 AAR resource package(s).
+[preflight-WARN] [PRODUCT_FLAVORS_DEFAULT_VARIANT] Product flavors detected (free, paid); compiling default/main sourceSet on-device.
+[preflight-WARN] [VIEW_BINDING_ON_DEVICE] ViewBinding enabled (viewBinding = true): generating *Binding classes on-device.
+Compiler target: jvm-target=11 (project config: unspecified, default 11)
+AAPT2 linked resources.apk (2 KB) and generated R.java
+AAPT2 linked proto-format resources_proto.apk (1 KB) for AAB
+ViewBinding: generated 1 *Binding.java class(es) on-device [standalone]
+Running K2JVMCompiler on 1 Kotlin source(s)…
+Kotlin home for ART PathUtil safety: /tmp/robolectric-ComprehensiveFeaturesEndToEndTest_multimodule_groovy_project_with_product_flavors_buildconfig_and_viewbinding_builds_sig5014284065065866410/com.aistudio.zip2apk.kvnqrx-dataDir/cache/build_jobs/z2a_20270101_052621_4c6fa6ed/compiler/native_compile/kotlin_home
+Compiler thread 'zip2apk-kotlinc' started with 64 MB stack
+Running Eclipse ECJ on 5 Java source(s) (incl. R.java & BuildConfig.java)…
+Compiler thread 'zip2apk-lambda-stubs' started with 64 MB stack
+[ecj-INFO] Using ECJ -1.8 with -bootclasspath android.jar (Android ART has no JDK jrt-fs; ECJ 3.33.0 rejects -bootclasspath at compliance >= 9).
+Compiler thread 'zip2apk-ecj' started with 64 MB stack
+Compiler thread 'zip2apk-bc-debug' started with 64 MB stack
+Compiler thread 'zip2apk-bc-release' started with 64 MB stack
+Variant BuildConfig.class prepared: debug (DEBUG=true, BUILD_TYPE=debug, id=com.demo.multimod, ver=2.0, custom=1) & release (DEBUG=false, BUILD_TYPE=release, id=com.demo.multimod, ver=2.0, custom=1)
+Heap status before DEX/R8: 1464 MB headroom (584 MB used / 2048 MB max)
+Debug DEX tree-shaken with R8 (-dontobfuscate -dontoptimize).
+Generated 1 Debug DEX file(s): classes.dex
+Running in-process R8 shrinking for Release (rules: 1 file(s) incl. 0 AAR consumer rule file(s) + safe defaults)…
+Generated 1 R8 shrunk Release DEX file(s): 4 KB (-16.1% vs Debug 5 KB) [classes.dex]
+ABI mode: universal (all available native ABIs included).
+Packaged & 16KB-aligned Debug APK (zipalign -P 16): app-debug-unsigned.apk (5 KB)
+Packaged & 16KB-aligned Release APK (zipalign -P 16): app-release-unsigned.apk (4 KB) (R8 shrunk)
+Packaged unsigned Release AAB: app-release-unsigned.aab (4 KB)
+Signing with local upload keystore (alias='upload', reused=true, sha256=9D:81:02:7F:...)
+Signed & verified Debug APK: multimod-debug-signed.apk (12761 bytes)
+Signed & verified Release APK: multimod-release-signed.apk (12761 bytes)
+Signed & verified AAB bundle: multimod-release-signed.aab (7647 bytes)
+[verify] Debug APK OK: Verified binary AndroidManifest.xml, resources, and 1 DEX file(s). · sha256:256d440419a6…
+[verify] Release APK OK: Verified binary AndroidManifest.xml, resources, and 1 DEX file(s). · sha256:b04d1bdde5fb…
+[verify] Release AAB OK: Play Store verified · BundleConfig.pb · proto manifest · resources.pb · 6 signed entries · PKCS#7 verified
+Saved signed APKs inside folder: /tmp/robolectric-ComprehensiveFeaturesEndToEndTest_multimodule_groovy_project_with_product_flavors_buildconfig_and_viewbinding_builds_sig5014284065065866410/com.aistudio.zip2apk.kvnqrx-dataDir/files/builds/z2a_20270101_052621_4c6fa6ed/local_native/multimod_APK_Outputs

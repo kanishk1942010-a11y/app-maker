@@ -358,13 +358,24 @@ class ArtSimToolchainTest {
                 zos.closeEntry()
             }
 
-            val keystoreFile = File("../debug.keystore").takeIf { it.isFile } ?: File("debug.keystore")
-            assertTrue("debug.keystore must exist at ${keystoreFile.absolutePath}", keystoreFile.isFile)
-            val ks = KeyStore.getInstance(KeyStore.getDefaultType())
-            FileInputStream(keystoreFile).use { ks.load(it, "android".toCharArray()) }
-            val alias = "androiddebugkey"
-            val privateKey = ks.getKey(alias, "android".toCharArray()) as PrivateKey
-            val cert = ks.getCertificate(alias) as X509Certificate
+            val keystoreFile = File("../debug.keystore").takeIf { it.isFile }
+                ?: File("debug.keystore").takeIf { it.isFile }
+            val privateKey: PrivateKey
+            val cert: X509Certificate
+            if (keystoreFile != null) {
+                val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+                FileInputStream(keystoreFile).use { ks.load(it, "android".toCharArray()) }
+                val alias = "androiddebugkey"
+                privateKey = ks.getKey(alias, "android".toCharArray()) as PrivateKey
+                cert = ks.getCertificate(alias) as X509Certificate
+            } else {
+                val kpg = java.security.KeyPairGenerator.getInstance("RSA")
+                kpg.initialize(2048)
+                val kp = kpg.generateKeyPair()
+                privateKey = kp.private
+                cert = com.example.engine.signing.LocalSigningKeyManager()
+                    .createSelfSignedCertificate(kp, commonName = "ArtSim Ephemeral Debug")
+            }
 
             val loader = newArtLoader()
             loader.use {

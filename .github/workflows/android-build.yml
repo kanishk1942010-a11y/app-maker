@@ -6,6 +6,27 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      build_variant:
+        description: 'Build variant (debug, release, or all)'
+        required: false
+        default: 'all'
+        type: string
+      session_id:
+        description: 'ZIP2APK build session ID'
+        required: false
+        default: ''
+        type: string
+      parent_session_id:
+        description: 'Parent session ID for recursion tracking'
+        required: false
+        default: ''
+        type: string
+      build_depth:
+        description: 'Recursion depth counter'
+        required: false
+        default: '0'
+        type: string
 
 permissions:
   contents: read
@@ -140,19 +161,30 @@ jobs:
 
       - name: Build Debug APK, Release APK, and Release AAB
         shell: bash
+        env:
+          BUILD_VARIANT: ${{ inputs.build_variant || 'all' }}
+          Z2A_SESSION_ID: ${{ inputs.session_id || '' }}
+          Z2A_PARENT_SESSION_ID: ${{ inputs.parent_session_id || '' }}
+          Z2A_BUILD_DEPTH: ${{ inputs.build_depth || '0' }}
         run: |
-          ./gradlew --no-daemon --stacktrace \
-            :app:assembleDebug \
-            :app:assembleRelease \
-            :app:bundleRelease
+          echo "Build session: id=${Z2A_SESSION_ID:-ci} parent=${Z2A_PARENT_SESSION_ID:-none} depth=${Z2A_BUILD_DEPTH}"
+          if [ "$BUILD_VARIANT" = "debug" ]; then
+            ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          elif [ "$BUILD_VARIANT" = "release" ]; then
+            ./gradlew --no-daemon --stacktrace :app:assembleRelease :app:bundleRelease
+          else
+            ./gradlew --no-daemon --stacktrace :app:assembleDebug :app:assembleRelease :app:bundleRelease
+          fi
 
       - name: Verify APK and AAB signatures & collect outputs
         shell: bash
         run: |
           mkdir -p ci_outputs
-          cp app/build/outputs/apk/debug/*.apk ci_outputs/
-          cp app/build/outputs/apk/release/*.apk ci_outputs/
-          cp app/build/outputs/bundle/release/*.aab ci_outputs/
+          find app/build/outputs/apk/debug -name "*.apk" -exec cp {} ci_outputs/ \; 2>/dev/null || true
+          find app/build/outputs/apk/release -name "*.apk" -exec cp {} ci_outputs/ \; 2>/dev/null || true
+          find app/build/outputs/bundle/release -name "*.aab" -exec cp {} ci_outputs/ \; 2>/dev/null || true
+          ls -la ci_outputs/
+          test -n "$(find ci_outputs -name '*.apk' -print -quit)" || { echo "::error::No APK produced!"; exit 1; }
 
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)"
           if [ -n "$APKSIGNER" ]; then
@@ -178,7 +210,15 @@ jobs:
             fi
           done
 
-          (cd ci_outputs && sha256sum *.apk *.aab > SHA256SUMS.txt)
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1 || true)"
+          if [ -n "$AAPT2" ]; then
+            for apk in ci_outputs/*.apk; do
+              echo "=== aapt2 badging: $apk ===" | tee -a ci_outputs/APK_METADATA.txt
+              "$AAPT2" dump badging "$apk" | grep -E "^(package|sdkVersion|targetSdkVersion|application-label):" | tee -a ci_outputs/APK_METADATA.txt || true
+            done
+          fi
+
+          (cd ci_outputs && sha256sum *.apk *.aab 2>/dev/null > SHA256SUMS.txt || sha256sum *.apk > SHA256SUMS.txt)
           cat ci_outputs/SHA256SUMS.txt
 
       - name: Upload APK, AAB, and verification reports

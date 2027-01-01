@@ -23,6 +23,95 @@ enum class StageStatus {
     FAILED
 }
 
+enum class BuildMode(val label: String, val badge: String, val description: String) {
+    LOCAL_NATIVE_BUILD(
+        "LOCAL NATIVE BUILD",
+        "LOCAL",
+        "Compiles directly on-device with bundled Kotlin/ECJ/D8/AAPT2."
+    ),
+    CLOUD_GRADLE_BUILD(
+        "CLOUD GRADLE BUILD",
+        "CLOUD CI",
+        "Executes the real Gradle build and custom tasks via GitHub Actions."
+    ),
+    SOURCE_EXPORT_ONLY(
+        "SOURCE EXPORT ONLY",
+        "EXPORT",
+        "Exports the complete original source ZIP preserving all Gradle configs and tasks."
+    ),
+    DIAGNOSTIC_RECOVERY_APK(
+        "DIAGNOSTIC RECOVERY APK",
+        "RECOVERY",
+        "Offline diagnostic & source recovery APK (NOT the actual application APK)."
+    )
+}
+
+enum class BuildCapabilityTier {
+    LOCAL_COMPATIBLE,
+    CLOUD_REQUIRED,
+    SOURCE_EXPORT_ONLY
+}
+
+data class BuildRequirementsAssessment(
+    val capabilityTier: BuildCapabilityTier,
+    val recommendedMode: BuildMode,
+    val hasRootGradleConfig: Boolean,
+    val hasGradleWrapper: Boolean,
+    val hasGradleWrapperJar: Boolean,
+    val gradleVersion: String?,
+    val requiredJdkVersion: String?,
+    val agpVersion: String?,
+    val kotlinVersion: String?,
+    val customGradleTasks: List<String>,
+    val artPatchTasks: List<String>,
+    val requiredDependencies: List<String>,
+    val compileSdkRequired: Int?,
+    val hasNativeLibraries: Boolean,
+    val nativeAbisFound: List<String>,
+    val usesCmakeOrNdk: Boolean,
+    val desktopOnlyReasons: List<String>,
+    val isBuilderOwnSource: Boolean,
+    val ownSourceMarkers: List<String>,
+    val summary: String
+)
+
+data class BuildSessionContext(
+    val sessionId: String,
+    val parentSessionId: String? = null,
+    val depth: Int = 0,
+    val maxDepth: Int = 3,
+    val projectFingerprint: String = "",
+    val outputIsolationDir: String = "",
+    val isSelfSourceBuild: Boolean = false
+)
+
+data class CloudBuildConfig(
+    val owner: String = "",
+    val repo: String = "",
+    val branch: String = "main",
+    val workflowFile: String = "android-build.yml",
+    val artifactName: String = "",
+    val buildVariant: String = "debug"
+)
+
+data class CloudBuildSnapshot(
+    val runId: Long? = null,
+    val runNumber: Int? = null,
+    val htmlUrl: String? = null,
+    val status: String = "",
+    val conclusion: String? = null,
+    val workflowFile: String = "",
+    val branch: String = "",
+    val owner: String = "",
+    val repo: String = "",
+    val artifactId: Long? = null,
+    val artifactName: String? = null,
+    val apkPackageName: String? = null,
+    val apkVersionName: String? = null,
+    val apkVersionCode: Long? = null,
+    val logsExcerpt: List<String> = emptyList()
+)
+
 data class StageProgress(
     val stage: BuildStage,
     val status: StageStatus = StageStatus.PENDING,
@@ -109,7 +198,7 @@ data class UniversalAppConfig(
     val versionName: String = "1.0.0",
     val versionCode: Int = 1,
     val minSdk: Int = 24,
-    val targetSdk: Int = 35,
+    val targetSdk: Int = 36,
     val orientation: ScreenOrientationOption = ScreenOrientationOption.AUTO,
     val enableJavaScript: Boolean = true,
     val enableZoom: Boolean = true,
@@ -221,7 +310,16 @@ data class DetectedProjectInfo(
     val usesCoreLibraryDesugaring: Boolean = false,
     val usesMultidex: Boolean = false,
     val isBuilderOwnSource: Boolean = false,
-    val unbundledLibraryStatuses: Map<String, String> = emptyMap()
+    val unbundledLibraryStatuses: Map<String, String> = emptyMap(),
+    val hasRootGradleConfig: Boolean = false,
+    val hasGradleWrapper: Boolean = false,
+    val hasGradleWrapperJar: Boolean = false,
+    val hasNativeLibraries: Boolean = false,
+    val nativeAbisFound: List<String> = emptyList(),
+    val usesCmakeOrNdk: Boolean = false,
+    val artPatchTasks: List<String> = emptyList(),
+    val ownSourceMarkers: List<String> = emptyList(),
+    val buildRequirements: BuildRequirementsAssessment? = null
 )
 
 enum class ComponentStatus {
@@ -330,7 +428,19 @@ data class BuildResult(
     val dependencyWarnings: List<String> = emptyList(),
     val autoFixNotes: List<String> = emptyList(),
     val isRecoveryFallbackApk: Boolean = false,
-    val recoveryErrorSummary: String? = null
+    val recoveryErrorSummary: String? = null,
+    val playConsoleNotes: List<String> = emptyList(),
+    val buildMode: BuildMode = if (isRecoveryFallbackApk) BuildMode.DIAGNOSTIC_RECOVERY_APK else BuildMode.LOCAL_NATIVE_BUILD,
+    val sessionId: String? = null,
+    val parentSessionId: String? = null,
+    val buildDepth: Int = 0,
+    val cloudRunId: Long? = null,
+    val cloudRunUrl: String? = null,
+    val cloudArtifactName: String? = null,
+    val verifiedPackageName: String? = null,
+    val verifiedVersionName: String? = null,
+    val verifiedVersionCode: Long? = null,
+    val exportedSourceZipPath: String? = null
 ) {
     val primaryApk: BuildArtifact?
         get() = releaseApk ?: debugApk
@@ -388,6 +498,24 @@ sealed interface BuildStatusState {
         val nextStepHindi: String = "",
         val fullLogText: String = "",
         val canAutoRepair: Boolean = false
+    ) : BuildStatusState
+
+    data class CloudBuildPrepared(
+        val stage: BuildStage,
+        val headline: String,
+        val explanation: String,
+        val detectedProject: DetectedProjectInfo,
+        val requirements: BuildRequirementsAssessment,
+        val exportedSourceZipPath: String?,
+        val exportedSourceZipSize: Long = 0L,
+        val exportedSourceSha256: String? = null,
+        val workflowFilePath: String,
+        val sessionContext: BuildSessionContext,
+        val hasGitHubToken: Boolean = false,
+        val cloudConfig: CloudBuildConfig = CloudBuildConfig(),
+        val cloudSnapshot: CloudBuildSnapshot? = null,
+        val isCloudRunning: Boolean = false,
+        val cloudError: String? = null
     ) : BuildStatusState
 
     data class Succeeded(

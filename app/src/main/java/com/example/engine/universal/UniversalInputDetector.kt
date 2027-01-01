@@ -99,7 +99,7 @@ object UniversalInputDetector {
                     kind = UniversalInputKind.EXISTING_AAB,
                     suggestedAppName = baseName,
                     suggestedPackageName = defaultPkg,
-                    entryDetail = "Android App Bundle (.aab) ready for PKCS#7 re-signing & verification",
+                    entryDetail = "Android App Bundle (.aab) ready for Play Store repair, PKCS#7 re-signing & verification",
                     detectedMimeType = "application/octet-stream",
                     supportsCustomization = false
                 ),

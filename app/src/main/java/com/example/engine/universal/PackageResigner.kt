@@ -32,7 +32,8 @@ class PackageResigner(
         val schemeSummary: String = "",
         val signerSha256: String? = null,
         val detailMessage: String = "",
-        val splitCount: Int = 0
+        val splitCount: Int = 0,
+        val playConsoleWarnings: List<String> = emptyList()
     )
 
     fun resignApk(
@@ -92,12 +93,15 @@ class PackageResigner(
         onLog: (String) -> Unit = {}
     ): ResignOutcome {
         workDir.mkdirs()
-        val strippedAab = File(workDir, "stripped_${System.nanoTime()}.aab")
+        val repairedAab = File(workDir, "repaired_${System.nanoTime()}.aab")
         return try {
-            val strippedCount = stripOldSignatures(inputAab, strippedAab)
-            onLog("Stripped $strippedCount old signature entry(ies) from AAB.")
+            val repair = aabBuilder.repairAabForPlayStore(inputAab, repairedAab)
+            onLog("Stripped ${repair.strippedSignatureCount} old signature entry(ies) from AAB.")
+            repair.fixesApplied.forEach { fix ->
+                onLog("[aab-repair] $fix")
+            }
             val signResult = aabBuilder.signAab(
-                unsignedAab = strippedAab,
+                unsignedAab = repairedAab,
                 outputSignedAab = outputSignedAab,
                 identity = identity
             )
@@ -106,15 +110,24 @@ class PackageResigner(
                 outputSignedAab.delete()
                 return ResignOutcome(false, detailMessage = "Re-signed AAB failed verification: ${checkOut.reason}")
             }
+            checkOut.warnings.forEach { warn ->
+                onLog("[play-console-WARN] $warn")
+            }
+            val summaryNote = if (repair.fixesApplied.isNotEmpty()) {
+                "${checkOut.reason} (${repair.fixesApplied.size} Play Store fix(es) applied)"
+            } else {
+                checkOut.reason
+            }
             ResignOutcome(
                 success = true,
                 primaryOutput = outputSignedAab,
                 schemeSummary = signResult.signatureScheme,
                 signerSha256 = signResult.signerSha256,
-                detailMessage = checkOut.reason
+                detailMessage = summaryNote,
+                playConsoleWarnings = checkOut.warnings
             )
         } finally {
-            strippedAab.delete()
+            repairedAab.delete()
         }
     }
 

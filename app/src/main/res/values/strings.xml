@@ -120,4 +120,27 @@
     <string name="share_short">Share</string>
     <string name="build_recovery_apk_button">Build Recovery APK Offline</string>
     <string name="quick_actions_title">Download &amp; Install</string>
+    <string name="upload_key_backup_title">Play Store Upload Key Backup</string>
+    <string name="upload_key_backup_body">Back up your built-in .jks keystore and password. If you reinstall this app without a backup, you cannot upload updates to an existing Google Play app.</string>
+    <string name="upload_key_export_button">Export .jks Backup</string>
+    <string name="upload_key_copy_password">Copy Password</string>
+    <string name="upload_key_not_created">Built-in upload key will be generated automatically on your first Release/AAB build.</string>
+    <string name="github_pat_title">GitHub Token (Cloud Gradle Build)</string>
+    <string name="github_pat_description">Used to dispatch real GitHub Actions builds, read Gradle logs, and retrieve APK artifacts. Needs Actions (read &amp; write) and Contents (read) permissions. Stored encrypted with Android Keystore.</string>
+    <string name="github_pat_label">Personal Access Token</string>
+    <string name="github_pat_placeholder">github_pat_…</string>
+    <string name="github_pat_saved_status">Encrypted GitHub token saved</string>
+    <string name="cloud_build_start_button">Start Real Cloud Build</string>
+    <string name="cloud_build_export_source_button">Export Complete Source ZIP</string>
+    <string name="cloud_build_running_label">Monitoring GitHub Actions…</string>
+    <string name="cloud_build_owner_label">GitHub Owner</string>
+    <string name="cloud_build_repo_label">Repository</string>
+    <string name="cloud_build_branch_label">Branch</string>
+    <string name="cloud_build_workflow_label">Workflow File</string>
+    <string name="cloud_build_variant_label">Variant (debug/release)</string>
+    <string name="cloud_build_recovery_warning_button">Diagnostic Recovery APK (Not Real App)</string>
+    <string name="cloud_build_token_missing_hint">Add a GitHub Personal Access Token in Settings to dispatch a real Cloud Gradle Build, or export the complete source ZIP for Android Studio / GitHub Actions.</string>
+    <string name="build_mode_cloud_title">Cloud Gradle Build Completed</string>
+    <string name="build_mode_local_title">Local Native Build Completed</string>
+    <string name="build_mode_recovery_title">Diagnostic Recovery APK (NOT Actual App)</string>
 </resources>

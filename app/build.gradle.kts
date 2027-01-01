@@ -69,6 +69,18 @@ abstract class ArtPatchTask : DefaultTask() {
       }
     }
 
+    val bufferSubtypes = setOf(
+      "java/nio/ByteBuffer",
+      "java/nio/CharBuffer",
+      "java/nio/IntBuffer",
+      "java/nio/LongBuffer",
+      "java/nio/ShortBuffer",
+      "java/nio/FloatBuffer",
+      "java/nio/DoubleBuffer",
+      "java/nio/MappedByteBuffer"
+    )
+    val bufferCovariantMethods = setOf("position", "limit", "mark", "reset", "clear", "flip", "rewind")
+
     val doPathUtil = applyPathUtilPatch.get()
     var patchedPathUtil = false
     val seenEntries = HashSet<String>()
@@ -204,6 +216,20 @@ abstract class ArtPatchTask : DefaultTask() {
                           "(Ljava/nio/file/Path;)Ljava/lang/String;",
                           false
                         )
+                      } else if (opcode == Opcodes.INVOKEVIRTUAL &&
+                        owner in bufferSubtypes &&
+                        mName in bufferCovariantMethods &&
+                        mDesc.endsWith(")L$owner;")
+                      ) {
+                        val bufferDesc = mDesc.substringBefore(")") + ")Ljava/nio/Buffer;"
+                        super.visitMethodInsn(
+                          Opcodes.INVOKEVIRTUAL,
+                          "java/nio/Buffer",
+                          mName,
+                          bufferDesc,
+                          false
+                        )
+                        super.visitTypeInsn(Opcodes.CHECKCAST, owner)
                       } else {
                         super.visitMethodInsn(opcode, owner, mName, mDesc, isInterface)
                       }
@@ -258,7 +284,7 @@ val ecjRaw: Configuration by configurations.creating {
 val patchedKotlinCompilerJar = layout.buildDirectory.file("art_compat/kotlin-compiler-embeddable-art-2.4.21.jar")
 val patchKotlinCompilerForArt by tasks.registering(ArtPatchTask::class) {
   inputJars.from(kotlinCompilerRaw)
-  mappingRulesVersion.set("v3-ecj-sourceversion-filescompat")
+  mappingRulesVersion.set("v4-buffer-covariant-compat")
   applyPathUtilPatch.set(true)
   outputJar.set(patchedKotlinCompilerJar)
 }
@@ -266,7 +292,7 @@ val patchKotlinCompilerForArt by tasks.registering(ArtPatchTask::class) {
 val patchedEcjJar = layout.buildDirectory.file("art_compat/ecj-art-3.33.0.jar")
 val patchEcjForArt by tasks.registering(ArtPatchTask::class) {
   inputJars.from(ecjRaw)
-  mappingRulesVersion.set("v3-ecj-sourceversion-filescompat")
+  mappingRulesVersion.set("v4-buffer-covariant-compat")
   applyPathUtilPatch.set(false)
   outputJar.set(patchedEcjJar)
 }

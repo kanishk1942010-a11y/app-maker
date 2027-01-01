@@ -383,10 +383,14 @@ class BuilderCompletenessUnitTest {
         assertFalse("VIEW_BINDING_UNSUPPORTED" in codes)
         val vbIssue = preflight.first { it.code == "VIEW_BINDING_ON_DEVICE" }
         assertEquals(BuildPreflight.Severity.WARN, vbIssue.severity)
-        assertTrue("DATA_BINDING_UNSUPPORTED" in codes)
+        assertTrue("DATA_BINDING_ON_DEVICE" in codes)
+        assertFalse("DATA_BINDING_UNSUPPORTED" in codes)
+        assertEquals(BuildPreflight.Severity.WARN, preflight.first { it.code == "DATA_BINDING_ON_DEVICE" }.severity)
         assertTrue("PARCELIZE_UNSUPPORTED" in codes)
         assertTrue("KOTLIN_SERIALIZATION_UNSUPPORTED" in codes)
-        assertTrue("SAFE_ARGS_UNSUPPORTED" in codes)
+        assertTrue("SAFE_ARGS_ON_DEVICE" in codes)
+        assertFalse("SAFE_ARGS_UNSUPPORTED" in codes)
+        assertEquals(BuildPreflight.Severity.WARN, preflight.first { it.code == "SAFE_ARGS_ON_DEVICE" }.severity)
         assertTrue("CORE_LIBRARY_DESUGARING_UNSUPPORTED" in codes)
         assertTrue("MULTIDEX_NOT_NEEDED_MIN_SDK_21" in codes)
     }

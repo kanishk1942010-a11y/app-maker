@@ -21,6 +21,7 @@ import com.example.model.BuildHistoryEntry
 import com.example.model.BuildOptions
 import com.example.model.BuildResult
 import com.example.model.BuildStatusState
+import com.example.model.CloudBuildConfig
 import com.example.model.ComponentStatus
 import com.example.model.InstallStatus
 import com.example.model.SelectedZipInfo
@@ -55,7 +56,9 @@ data class Zip2ApkUiState(
     val autoRepairStatus: String = "",
     val lastRepairResult: com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult? = null,
     val detectedSummary: UniversalDetectedSummary? = null,
-    val buildHistory: List<BuildHistoryEntry> = emptyList()
+    val buildHistory: List<BuildHistoryEntry> = emptyList(),
+    val maskedGitHubToken: String? = null,
+    val cloudConfig: CloudBuildConfig = CloudBuildConfig()
 )
 
 class Zip2ApkViewModel(application: Application) : AndroidViewModel(application) {
@@ -64,9 +67,11 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     private val buildEngine = LocalBuildEngine(application.applicationContext, zipProcessor)
     private val apkInstaller = ApkInstallerManager(application.applicationContext)
     private val apiKeyStore = com.example.engine.security.EncryptedApiKeyStore(application.applicationContext)
+    private val githubTokenStore = com.example.engine.security.EncryptedApiKeyStore.forGitHubToken(application.applicationContext)
+    private val cloudConfigFile = File(application.applicationContext.filesDir, "cloud_build_config.json")
 
     private val _selectedZip = MutableStateFlow<SelectedZipInfo?>(null)
-    private val _buildOptions = MutableStateFlow(BuildOptions(autoFallbackApkOnError = true))
+    private val _buildOptions = MutableStateFlow(BuildOptions(autoFallbackApkOnError = false))
     private val _isBuilding = MutableStateFlow(false)
     private val _isImportingToolchain = MutableStateFlow(false)
     private val _pendingNavigateToResult = MutableStateFlow(false)
@@ -79,6 +84,8 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
     private val _smokeTestReport = MutableStateFlow<com.example.engine.build.ToolchainSmokeTestRunner.SmokeTestReport?>(null)
     private val _isRunningSmokeTest = MutableStateFlow(false)
     private val _maskedApiKey = MutableStateFlow(runCatching { apiKeyStore.getMaskedPreview() }.getOrNull())
+    private val _maskedGitHubToken = MutableStateFlow(runCatching { githubTokenStore.getMaskedPreview() }.getOrNull())
+    private val _cloudConfig = MutableStateFlow(loadCloudConfig())
     private val _isAutoRepairing = MutableStateFlow(false)
     private val _autoRepairStatus = MutableStateFlow("")
     private val _lastRepairResult = MutableStateFlow<com.example.engine.repair.AutoRepairCoordinator.RepairSessionResult?>(null)
@@ -132,8 +139,13 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         RepairUiFlags(key, repairing, status, result)
     }
 
-    private val universalFlow = combine(_detectedSummary, _buildHistory) { summary, history ->
-        summary to history
+    private val universalFlow = combine(
+        _detectedSummary,
+        _buildHistory,
+        _maskedGitHubToken,
+        _cloudConfig
+    ) { summary, history, ghToken, cloudCfg ->
+        arrayOf<Any?>(summary, history, ghToken, cloudCfg)
     }
 
     private val smokeFlow = combine(_smokeTestReport, _isRunningSmokeTest, repairFlow, universalFlow) { report, running, repair, univ ->
@@ -152,7 +164,13 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         val running = extra[1] as Boolean
         val repair = extra[2] as RepairUiFlags
         @Suppress("UNCHECKED_CAST")
-        val univ = extra[3] as Pair<UniversalDetectedSummary?, List<BuildHistoryEntry>>
+        val univ = extra[3] as Array<Any?>
+        @Suppress("UNCHECKED_CAST")
+        val summary = univ[0] as UniversalDetectedSummary?
+        @Suppress("UNCHECKED_CAST")
+        val history = univ[1] as List<BuildHistoryEntry>
+        val ghToken = univ[2] as String?
+        val cloudCfg = univ[3] as CloudBuildConfig
         Zip2ApkUiState(
             selectedZip = flags.selectedZip,
             buildOptions = flags.buildOptions,
@@ -170,8 +188,10 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             isAutoRepairing = repair.isAutoRepairing,
             autoRepairStatus = repair.autoRepairStatus,
             lastRepairResult = repair.lastRepairResult,
-            detectedSummary = univ.first,
-            buildHistory = univ.second
+            detectedSummary = summary,
+            buildHistory = history,
+            maskedGitHubToken = ghToken,
+            cloudConfig = cloudCfg
         )
     }.stateIn(
         scope = viewModelScope,
@@ -324,7 +344,14 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
         activeBuildJob = viewModelScope.launch {
             _isBuilding.value = true
             try {
-                buildEngine.runBuild(target, _buildOptions.value, allowOnlineDownload = allowOnlineDownload)
+                val ghToken = runCatching { githubTokenStore.loadApiKey() }.getOrNull()
+                buildEngine.runBuild(
+                    selectedZip = target,
+                    options = _buildOptions.value,
+                    allowOnlineDownload = allowOnlineDownload,
+                    cloudConfig = _cloudConfig.value,
+                    gitHubToken = ghToken
+                )
                 _onlineCacheStats.value = buildEngine.getOnlineCacheStats()
                 _buildHistory.value = buildEngine.getBuildHistory()
                 if (buildEngine.snapshot.value.statusState is BuildStatusState.Succeeded) {
@@ -819,6 +846,120 @@ class Zip2ApkViewModel(application: Application) : AndroidViewModel(application)
             apiKeyStore.clearApiKey()
             _maskedApiKey.value = null
             _snackbarMessage.value = "Gemini API key removed."
+        }
+    }
+
+    fun saveGitHubToken(rawToken: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                githubTokenStore.saveApiKey(rawToken)
+                _maskedGitHubToken.value = githubTokenStore.getMaskedPreview()
+            }.onSuccess {
+                _snackbarMessage.value = "GitHub token saved encrypted."
+            }.onFailure { err ->
+                _snackbarMessage.value = "Could not encrypt GitHub token: ${err.message ?: err.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun clearGitHubToken() {
+        viewModelScope.launch(Dispatchers.IO) {
+            githubTokenStore.clearApiKey()
+            _maskedGitHubToken.value = null
+            _snackbarMessage.value = "GitHub token removed."
+        }
+    }
+
+    fun updateCloudBuildConfig(config: CloudBuildConfig) {
+        _cloudConfig.value = config
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val json = org.json.JSONObject().apply {
+                    put("owner", config.owner.trim())
+                    put("repo", config.repo.trim())
+                    put("branch", config.branch.trim().ifBlank { "main" })
+                    put("workflowFile", config.workflowFile.trim().ifBlank { "android-build.yml" })
+                    put("artifactName", config.artifactName.trim())
+                    put("buildVariant", config.buildVariant.trim().ifBlank { "debug" })
+                }
+                cloudConfigFile.writeText(json.toString(2), Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun loadCloudConfig(): CloudBuildConfig {
+        if (!cloudConfigFile.isFile) return CloudBuildConfig()
+        return runCatching {
+            val json = org.json.JSONObject(cloudConfigFile.readText(Charsets.UTF_8))
+            CloudBuildConfig(
+                owner = json.optString("owner", ""),
+                repo = json.optString("repo", ""),
+                branch = json.optString("branch", "main").ifBlank { "main" },
+                workflowFile = json.optString("workflowFile", "android-build.yml").ifBlank { "android-build.yml" },
+                artifactName = json.optString("artifactName", ""),
+                buildVariant = json.optString("buildVariant", "debug").ifBlank { "debug" }
+            )
+        }.getOrDefault(CloudBuildConfig())
+    }
+
+    fun startCloudGradleBuild(config: CloudBuildConfig) {
+        val prepared = buildEngine.snapshot.value.statusState as? BuildStatusState.CloudBuildPrepared ?: run {
+            _snackbarMessage.value = "Prepare a project for Cloud Gradle Build first."
+            return
+        }
+        if (_isBuilding.value) return
+        updateCloudBuildConfig(config)
+        apkInstaller.resetStatus()
+        activeBuildJob = viewModelScope.launch {
+            _isBuilding.value = true
+            try {
+                val token = runCatching { githubTokenStore.loadApiKey() }.getOrNull().orEmpty()
+                buildEngine.runCloudGradleBuild(
+                    prepared = prepared,
+                    config = config,
+                    gitHubToken = token
+                )
+                _buildHistory.value = buildEngine.getBuildHistory()
+                if (buildEngine.snapshot.value.statusState is BuildStatusState.Succeeded) {
+                    _pendingNavigateToResult.value = true
+                }
+            } finally {
+                _isBuilding.value = false
+                activeBuildJob = null
+            }
+        }
+    }
+
+    fun exportCloudSourceZipToUri(sourceZipPath: String, destUri: Uri) {
+        val context = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val sourceFile = File(sourceZipPath)
+                require(sourceFile.isFile) { "Exported source ZIP no longer exists on device." }
+                context.contentResolver.openOutputStream(destUri)?.use { output ->
+                    FileInputStream(sourceFile).use { input ->
+                        input.copyTo(output, bufferSize = 16 * 1024)
+                    }
+                } ?: error("Unable to open destination ZIP stream.")
+            }.onSuccess {
+                _snackbarMessage.value = "Saved complete source ZIP successfully."
+            }.onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Failed to export source ZIP."
+            }
+        }
+    }
+
+    fun getUploadKeyBackupInfo(): com.example.engine.signing.LocalSigningKeyManager.UploadKeyBackupInfo? =
+        buildEngine.getUploadKeyBackupInfo()
+
+    fun exportUploadKeystore(targetUri: Uri) {
+        viewModelScope.launch {
+            val ok = buildEngine.exportUploadKeystoreToUri(targetUri)
+            _snackbarMessage.value = if (ok) {
+                "Upload keystore (.jks) exported. Back up its password & alias securely!"
+            } else {
+                "Could not export upload keystore."
+            }
         }
     }
 

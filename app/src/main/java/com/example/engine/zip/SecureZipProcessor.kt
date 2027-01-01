@@ -42,18 +42,43 @@ data class ZipExtractionSummary(
 class SecureZipProcessor(
     private val maxEntryCount: Int = DEFAULT_MAX_ENTRY_COUNT,
     private val maxTotalUncompressedBytes: Long = DEFAULT_MAX_UNCOMPRESSED_BYTES,
-    private val maxCompressionRatio: Long = DEFAULT_MAX_COMPRESSION_RATIO
+    private val maxCompressionRatio: Long = DEFAULT_MAX_COMPRESSION_RATIO,
+    private val minFreeStorageBytes: Long = DEFAULT_MIN_FREE_STORAGE_BYTES
 ) {
     companion object {
         const val DEFAULT_MAX_ENTRY_COUNT = 25_000
         const val DEFAULT_MAX_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L // 512 MB
         const val DEFAULT_MAX_COMPRESSION_RATIO = 120L
+        const val DEFAULT_MIN_FREE_STORAGE_BYTES = 64L * 1024L * 1024L // 64 MB safety headroom
+        const val DEFAULT_STALE_WORKSPACE_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
         private const val RATIO_CHECK_THRESHOLD_BYTES = 1024L * 1024L // 1 MB
         private const val BUFFER_SIZE = 16 * 1024
 
         private val ZIP_LOCAL_HEADER = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
         private val ZIP_EMPTY_HEADER = byteArrayOf(0x50, 0x4B, 0x05, 0x06)
         private val ZIP_SPANNED_HEADER = byteArrayOf(0x50, 0x4B, 0x07, 0x08)
+
+        /**
+         * Removes stale temporary extraction/build workspaces left behind after crashes or
+         * process termination. Never deletes directories modified within [maxAgeMs].
+         */
+        fun cleanupStaleWorkspaces(
+            baseDir: File,
+            maxAgeMs: Long = DEFAULT_STALE_WORKSPACE_AGE_MS,
+            nowMs: Long = System.currentTimeMillis()
+        ): Int {
+            if (!baseDir.isDirectory) return 0
+            var removed = 0
+            val children = baseDir.listFiles().orEmpty()
+            for (child in children) {
+                if (nowMs - child.lastModified() >= maxAgeMs) {
+                    if (runCatching { child.deleteRecursively() }.getOrDefault(false)) {
+                        removed++
+                    }
+                }
+            }
+            return removed
+        }
     }
 
     fun queryUriMetadata(contentResolver: ContentResolver, uri: Uri): SelectedZipInfo {
@@ -119,8 +144,10 @@ class SecureZipProcessor(
         uri: Uri,
         destFile: File,
         expectedTotalBytes: Long?,
+        maxBytesOverride: Long? = null,
         onBytesRead: (bytesRead: Long, totalBytes: Long?) -> Unit = { _, _ -> }
     ): Pair<Long, String> {
+        val effectiveLimit = maxBytesOverride ?: maxTotalUncompressedBytes
         val input = contentResolver.openInputStream(uri)
             ?: throw ZipSecurityException.InvalidArchive("Unable to open selected file stream.")
         destFile.parentFile?.mkdirs()
@@ -136,9 +163,9 @@ class SecureZipProcessor(
                     digest.update(buffer, 0, read)
                     out.write(buffer, 0, read)
                     totalRead += read
-                    if (totalRead > maxTotalUncompressedBytes) {
+                    if (totalRead > effectiveLimit) {
                         throw ZipSecurityException.QuotaExceeded(
-                            "Selected file exceeds maximum allowed size (${maxTotalUncompressedBytes / (1024 * 1024)} MB)."
+                            "Selected file exceeds maximum allowed size (${effectiveLimit / (1024 * 1024)} MB)."
                         )
                     }
                     onBytesRead(totalRead, expectedTotalBytes)
@@ -219,6 +246,16 @@ class SecureZipProcessor(
 
         val destCanonicalRoot = destinationDir.canonicalFile
         val rootPrefix = destCanonicalRoot.path + File.separator
+        val usableSpace = destCanonicalRoot.usableSpace
+        val estimatedRequired = (archiveFile.length() * 2L).coerceAtMost(maxTotalUncompressedBytes)
+        if (usableSpace > 0L && usableSpace < estimatedRequired + minFreeStorageBytes) {
+            destinationDir.deleteRecursively()
+            val availMb = usableSpace / (1024L * 1024L)
+            val reqMb = (estimatedRequired + minFreeStorageBytes) / (1024L * 1024L)
+            throw ZipSecurityException.QuotaExceeded(
+                "Insufficient free storage for ZIP extraction ($availMb MB available, ~$reqMb MB recommended)."
+            )
+        }
 
         var entryCount = 0
         var fileCount = 0
@@ -230,6 +267,9 @@ class SecureZipProcessor(
             ZipInputStream(BufferedInputStream(FileInputStream(archiveFile), BUFFER_SIZE)).use { zis ->
                 var entry: ZipEntry? = zis.nextEntry
                 while (entry != null) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw kotlinx.coroutines.CancellationException("ZIP extraction cancelled.")
+                    }
                     entryCount++
                     if (entryCount > maxEntryCount) {
                         throw ZipSecurityException.QuotaExceeded(
@@ -258,6 +298,9 @@ class SecureZipProcessor(
                         var entryBytesWritten = 0L
                         FileOutputStream(outFile).use { fos ->
                             while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw kotlinx.coroutines.CancellationException("ZIP extraction cancelled.")
+                                }
                                 val read = zis.read(buffer)
                                 if (read <= 0) break
                                 totalBytesWritten += read
